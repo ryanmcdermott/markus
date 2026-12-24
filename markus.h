@@ -2418,6 +2418,7 @@ class InlinePass {
           continue;
         case ']':
           next = CloseBracket(pos);
+          if (next == pos + 1) continue;
           break;
         case '\n':
           AddLineBreak(pos, resume);
@@ -2425,7 +2426,6 @@ class InlinePass {
         default:
           continue;
       }
-      if (next == pos + 1) continue;
       resume = next;
       if (next - window < 64) {
         bits &= ~uint64_t{0} << (next - window);
@@ -3721,19 +3721,14 @@ class InlineBuilder {
     parents_.Push({ids_.size(), 0});
     const uint32_t end = mark.end - 1;
     plain_begin_ = mark.begin + 1;
-    uint32_t pos = plain_begin_;
-    while (pos < end) {
-      if (text_[pos] == '&') {
-        const Entity entity = ParseEntity(text_ + pos, text_ + end);
-        if (entity.length != 0) {
-          EndText(pos);
-          AddEntity(pos, entity);
-          plain_begin_ = pos + entity.length;
-          pos = plain_begin_;
-          continue;
-        }
-      }
-      ++pos;
+    // There is no second "&" in an entity, so it does not have to be skipped.
+    for (uint32_t pos = plain_begin_; pos < end; ++pos) {
+      if (text_[pos] != '&') continue;
+      const Entity entity = ParseEntity(text_ + pos, text_ + end);
+      if (entity.length == 0) continue;
+      EndText(pos);
+      AddEntity(pos, entity);
+      plain_begin_ = pos + entity.length;
     }
     EndText(end);
     plain_begin_ = mark.end;
