@@ -1,0 +1,597 @@
+Fixes for cmark 0.31.1, so that the fuzz test can compare markus to it.
+
+cmark does not follow the CommonMark specification in these cases:
+
+- The end of a comment, processing instruction or CDATA section is missed if
+  more of its characters are in front of it: <!--a--->, <?a??>.
+- <![cdata[ can begin an HTML block, although it is not in capitals, and so can
+  <pre/>, <script/>, <style/> and <textarea/>.
+- Link destinations can contain control characters, and URI autolinks can
+  contain DEL.
+- An escaped quote can end a link title: [a](b "c\").
+- A link can contain other links: [a [b](c) [d] e](f).
+- A backslash before a newline hides that newline in <...> destinations.
+- Tabs are stripped from <...> destinations.
+- A title that turns out not to be part of a link reference definition is still
+  used for it.
+- [foo][ ] is treated like [foo][], so that [ ] disappears.
+- Entities are resolved before backslash escapes, so \&amp; becomes &.
+- Link labels are limited to 1000 bytes instead of 999 characters.
+- Tabs are stripped before a line ending within a paragraph.
+- After a search for the end of a code span has failed, others can fail as well:
+  ``` `` ` `` `a`.
+- A list item can begin with two blank lines, if the second one is indented.
+- A paragraph with nothing but link reference definitions does not count when it
+  is decided whether a list is loose.
+- After such a paragraph, --- is text and not a thematic break.
+- The indentation of a lazy continuation line is kept if the line before it ends
+  with a backslash.
+- The indentation of a code fence is wrong if there is a tab in it.
+- A fence of 300 characters can be closed by one of 255.
+- A blank line after a thematic break does not make a list loose.
+- An info string is trimmed after its entities are resolved, not before.
+
+cmark knows Unicode 15.0, but not the five symbols that are new in Unicode 15.1.
+
+The specification leaves these open, and markus does what commonmark.js does,
+except for the last one, where all three differ:
+
+- An empty title is left out.
+- A single quote in a URL is not escaped.
+- Raw HTML is left out of the description of an image.
+
+The parts of cmark that are quoted below are under the license in
+commonmark-spec/COPYING.
+
+--- a/blocks.c
++++ b/blocks.c
+@@ -10,6 +10,7 @@
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <strings.h>
+ 
+ #include "cmark_ctype.h"
+ #include "parser.h"
+@@ -32,6 +33,16 @@
+ 
+ #define peek_at(i, n) (i)->data[n]
+ 
++// Whether a line does not begin an HTML block, although the scanners say so.
++static bool is_no_html(const char *line) {
++  return strncasecmp(line, "<pre/>", 6) == 0 ||
++         strncasecmp(line, "<script/>", 9) == 0 ||
++         strncasecmp(line, "<style/>", 8) == 0 ||
++         strncasecmp(line, "<textarea/>", 11) == 0 ||
++         (strncasecmp(line, "<![CDATA[", 9) == 0 &&
++          strncmp(line, "<![CDATA[", 9) != 0);
++}
++
+ static bool S_last_line_blank(const cmark_node *node) {
+   return (node->flags & CMARK_NODE__LAST_LINE_BLANK) != 0;
+ }
+@@ -139,6 +150,9 @@
+ 
+ static cmark_node *finalize(cmark_parser *parser, cmark_node *b);
+ 
++// In inlines.c.
++void cmark_unescape(cmark_strbuf *out, const unsigned char *src, bufsize_t len);
++
+ // Returns true if line has only space characters, else false.
+ static bool is_blank(cmark_strbuf *s, bufsize_t offset) {
+   while (offset < s->size) {
+@@ -288,10 +302,7 @@
+   case CMARK_NODE_PARAGRAPH:
+   {
+     has_content = resolve_reference_link_definitions(parser);
+-    if (!has_content) {
+-      // remove blank node (former reference def)
+-      cmark_node_free(b);
+-    } else {
++    if (has_content) {
+       b->len = node_content->size;
+       b->data = cmark_strbuf_detach(node_content);
+     }
+@@ -314,9 +325,9 @@
+         b->as.code.info = NULL;
+       } else {
+         cmark_strbuf tmp = CMARK_BUF_INIT(parser->mem);
+-        houdini_unescape_html_f(&tmp, node_content->ptr, pos);
+-        cmark_strbuf_trim(&tmp);
+-        cmark_strbuf_unescape(&tmp);
++        cmark_chunk info = {node_content->ptr, pos};
++        cmark_chunk_trim(&info);
++        cmark_unescape(&tmp, info.data, info.len);
+         b->as.code.info = cmark_strbuf_detach(&tmp);
+       }
+ 
+@@ -415,6 +426,9 @@
+         cur->data = NULL;
+         cur->len = 0;
+       }
++    } else if (S_type(cur) == CMARK_NODE_PARAGRAPH && !cur->first_child) {
++      // It had nothing but link reference definitions.
++      cmark_node_free(cur);
+     }
+   }
+ 
+@@ -799,6 +813,9 @@
+                                    cmark_node *container) {
+   bool res = false;
+ 
++  if (parser->blank && container->first_child == NULL)
++    return false;
++
+   if (parser->indent >=
+       container->as.list.marker_offset + container->as.list.padding) {
+     S_advance_offset(parser, input, container->as.list.marker_offset +
+@@ -942,8 +959,9 @@
+       if (!parse_code_block_prefix(parser, input, container, &should_continue))
+         goto done;
+       break;
++    case CMARK_NODE_THEMATIC_BREAK:
+     case CMARK_NODE_HEADING:
+-      // a heading can never contain more than one line
++      // these can never contain more than one line
+       goto done;
+     case CMARK_NODE_HTML_BLOCK:
+       if (!parse_html_block_prefix(parser, container))
+@@ -981,7 +999,6 @@
+   bufsize_t matched = 0;
+   int lev = 0;
+   bool save_partially_consumed_tab;
+-  bool has_content;
+   int save_offset;
+   int save_column;
+ 
+@@ -1033,15 +1050,16 @@
+                              parser->first_nonspace + 1);
+       (*container)->as.code.fenced = true;
+       (*container)->as.code.fence_char = peek_at(input, parser->first_nonspace);
+-      (*container)->as.code.fence_length = (matched > 255) ? 255 : matched;
+-      (*container)->as.code.fence_offset =
+-          (int8_t)(parser->first_nonspace - parser->offset);
++      (*container)->as.code.fence_length = matched;
++      (*container)->as.code.fence_offset = (uint8_t)parser->indent;
+       (*container)->as.code.info = NULL;
+       S_advance_offset(parser, input,
+                        parser->first_nonspace + matched - parser->offset,
+                        false);
+ 
+-    } else if (!indented && ((matched = scan_html_block_start(
++    } else if (!indented &&
++               !is_no_html((char *)input->data + parser->first_nonspace) &&
++                            ((matched = scan_html_block_start(
+                                   input, parser->first_nonspace)) ||
+                              (cont_type != CMARK_NODE_PARAGRAPH &&
+                               !maybe_lazy &&
+@@ -1054,17 +1072,12 @@
+       // text
+     } else if (!indented && cont_type == CMARK_NODE_PARAGRAPH &&
+                (lev =
+-                    scan_setext_heading_line(input, parser->first_nonspace))) {
+-      // finalize paragraph, resolving reference links
+-      has_content = resolve_reference_link_definitions(parser);
+-
+-      if (has_content) {
+-
+-        (*container)->type = (uint16_t)CMARK_NODE_HEADING;
+-        (*container)->as.heading.level = lev;
+-        (*container)->as.heading.setext = true;
+-        S_advance_offset(parser, input, input->len - 1 - parser->offset, false);
+-      }
++                    scan_setext_heading_line(input, parser->first_nonspace)) &&
++               resolve_reference_link_definitions(parser)) {
++      (*container)->type = (uint16_t)CMARK_NODE_HEADING;
++      (*container)->as.heading.level = lev;
++      (*container)->as.heading.setext = true;
++      S_advance_offset(parser, input, input->len - 1 - parser->offset, false);
+     } else if (!indented &&
+                !(cont_type == CMARK_NODE_PARAGRAPH && !all_matched) &&
+                (parser->thematic_break_kill_pos <= parser->first_nonspace) &&
+@@ -1196,6 +1209,8 @@
+   if (parser->current != last_matched_container &&
+       container == last_matched_container && !parser->blank &&
+       S_type(parser->current) == CMARK_NODE_PARAGRAPH) {
++    S_advance_offset(parser, input, parser->first_nonspace - parser->offset,
++                     false);
+     add_line(input, parser);
+   } else { // not a lazy continuation
+     // Finalize any blocks that were not matched and set cur to container:
+--- a/houdini_href_e.c
++++ b/houdini_href_e.c
+@@ -84,7 +84,7 @@
+      * according to the standard; it needs HTML
+      * entity escaping too */
+     case '\'':
+-      cmark_strbuf_puts(ob, "&#x27;");
++      cmark_strbuf_putc(ob, '\'');
+       break;
+ 
+ /* the space can be escaped to %20 or a plus
+--- a/html.c
++++ b/html.c
+@@ -61,10 +61,12 @@
+     switch (node->type) {
+     case CMARK_NODE_TEXT:
+     case CMARK_NODE_CODE:
+-    case CMARK_NODE_HTML_INLINE:
+       escape_html(html, node->data, node->len);
+       break;
+ 
++    case CMARK_NODE_HTML_INLINE:
++      break;
++
+     case CMARK_NODE_LINEBREAK:
+     case CMARK_NODE_SOFTBREAK:
+       cmark_strbuf_putc(html, ' ');
+@@ -147,7 +149,8 @@
+   case CMARK_NODE_CODE_BLOCK:
+     cr(html);
+ 
+-    if (node->as.code.info == NULL || node->as.code.info[0] == 0) {
++    if (node->as.code.info == NULL || node->as.code.info[0] == 0 ||
++        cmark_isspace(node->as.code.info[0])) {
+       cmark_strbuf_puts(html, "<pre");
+       S_render_sourcepos(node, html, options);
+       cmark_strbuf_puts(html, "><code>");
+@@ -285,7 +288,7 @@
+         houdini_escape_href(html, node->as.link.url,
+                             (bufsize_t)strlen((char *)node->as.link.url));
+       }
+-      if (node->as.link.title) {
++      if (node->as.link.title && node->as.link.title[0]) {
+         cmark_strbuf_puts(html, "\" title=\"");
+         escape_html(html, node->as.link.title,
+                     (bufsize_t)strlen((char *)node->as.link.title));
+@@ -307,7 +310,7 @@
+       cmark_strbuf_puts(html, "\" alt=\"");
+       state->plain = node;
+     } else {
+-      if (node->as.link.title) {
++      if (node->as.link.title && node->as.link.title[0]) {
+         cmark_strbuf_puts(html, "\" title=\"");
+         escape_html(html, node->as.link.title,
+                     (bufsize_t)strlen((char *)node->as.link.title));
+--- a/inlines.c
++++ b/inlines.c
+@@ -79,6 +79,90 @@
+ 
+ static int parse_inline(subject *subj, cmark_node *parent, int options);
+ 
++// Returns the position after the next `terminator`, or 0 if there is none.
++static bufsize_t find_end(cmark_chunk *input, bufsize_t pos,
++                          const char *terminator) {
++  bufsize_t len = (bufsize_t)strlen(terminator);
++  for (; pos + len <= input->len; ++pos) {
++    if (memcmp(input->data + pos, terminator, len) == 0)
++      return pos + len;
++  }
++  return 0;
++}
++
++// Returns the size of the comment, processing instruction, declaration or
++// CDATA section at the current position, which is after the "<", or 0.
++static bufsize_t scan_markup(subject *subj) {
++  const char *p = (const char *)subj->input.data + subj->pos;
++  const char *terminator;
++  bufsize_t start, end;
++  int flag;
++  if (strncmp(p, "!-->", 4) == 0)
++    return 4;
++  if (strncmp(p, "!--->", 5) == 0)
++    return 5;
++  if (strncmp(p, "!--", 3) == 0) {
++    start = 3, terminator = "-->", flag = FLAG_SKIP_HTML_COMMENT;
++  } else if (strncmp(p, "![CDATA[", 8) == 0) {
++    start = 8, terminator = "]]>", flag = FLAG_SKIP_HTML_CDATA;
++  } else if (p[0] == '!' && cmark_isalpha(p[1])) {
++    start = 2, terminator = ">", flag = FLAG_SKIP_HTML_DECLARATION;
++  } else if (p[0] == '?') {
++    start = 1, terminator = "?>", flag = FLAG_SKIP_HTML_PI;
++  } else {
++    return 0;
++  }
++  if (subj->flags & flag)
++    return 0;
++  end = find_end(&subj->input, subj->pos + start, terminator);
++  if (end == 0) {
++    subj->flags |= flag; // do not look for it again
++    return 0;
++  }
++  return end - subj->pos;
++}
++
++// Like scan_link_title(), but an escaped quote does not end the title.
++static bufsize_t scan_title(cmark_chunk *input, bufsize_t pos) {
++  bufsize_t i = pos + 1;
++  unsigned char open, close;
++  if (pos >= input->len)
++    return 0;
++  open = input->data[pos];
++  close = open == '(' ? ')' : open;
++  if (open != '"' && open != '\'' && open != '(')
++    return 0;
++  for (; i < input->len; ++i) {
++    if (input->data[i] == close)
++      return i + 1 - pos;
++    if (input->data[i] == '(' && open == '(')
++      return 0;
++    if (input->data[i] == '\\')
++      ++i;
++  }
++  return 0;
++}
++
++// Resolves backslash escapes and entities in one pass, so that the result of
++// one is never taken for the other.
++void cmark_unescape(cmark_strbuf *out, const unsigned char *src,
++                    bufsize_t len) {
++  bufsize_t i = 0;
++  while (i < len) {
++    if (src[i] == '\\' && i + 1 < len && cmark_ispunct(src[i + 1])) {
++      cmark_strbuf_putc(out, src[i + 1]);
++      i += 2;
++    } else if (src[i] == '&') {
++      bufsize_t used = houdini_unescape_ent(out, src + i + 1, len - i - 1);
++      if (used == 0)
++        cmark_strbuf_putc(out, '&');
++      i += 1 + used;
++    } else {
++      cmark_strbuf_putc(out, src[i++]);
++    }
++  }
++}
++
+ static void subject_from_buf(cmark_mem *mem, int line_number, int block_offset, subject *e,
+                              cmark_chunk *chunk, cmark_reference_map *refmap);
+ static bufsize_t subject_find_special_char(subject *subj, int options);
+@@ -343,7 +427,7 @@
+       numticks++;
+     }
+     // store position of ender
+-    if (numticks <= MAXBACKTICKS) {
++    if (numticks <= MAXBACKTICKS && !subj->scanned_for_backticks) {
+       subj->backticks[numticks] = subj->pos - numticks;
+     }
+     if (numticks == openticklength) {
+@@ -869,11 +953,7 @@
+ unsigned char *cmark_clean_url(cmark_mem *mem, cmark_chunk *url) {
+   cmark_strbuf buf = CMARK_BUF_INIT(mem);
+ 
+-  cmark_chunk_trim(url);
+-
+-  houdini_unescape_html_f(&buf, url->data, url->len);
+-
+-  cmark_strbuf_unescape(&buf);
++  cmark_unescape(&buf, url->data, url->len);
+   return cmark_strbuf_detach(&buf);
+ }
+ 
+@@ -891,12 +971,11 @@
+   // remove surrounding quotes if any:
+   if ((first == '\'' && last == '\'') || (first == '(' && last == ')') ||
+       (first == '"' && last == '"')) {
+-    houdini_unescape_html_f(&buf, title->data + 1, title->len - 2);
++    cmark_unescape(&buf, title->data + 1, title->len - 2);
+   } else {
+-    houdini_unescape_html_f(&buf, title->data, title->len);
++    cmark_unescape(&buf, title->data, title->len);
+   }
+ 
+-  cmark_strbuf_unescape(&buf);
+   return cmark_strbuf_detach(&buf);
+ }
+ 
+@@ -910,7 +989,8 @@
+ 
+   // first try to match a URL autolink
+   matchlen = scan_autolink_uri(&subj->input, subj->pos);
+-  if (matchlen > 0) {
++  if (matchlen > 0 &&
++      memchr(subj->input.data + subj->pos, 0x7F, matchlen) == NULL) {
+     contents = cmark_chunk_dup(&subj->input, subj->pos, matchlen - 1);
+     subj->pos += matchlen;
+ 
+@@ -929,57 +1009,8 @@
+   // finally, try to match an html tag
+   if (subj->pos + 2 <= subj->input.len) {
+     int c = subj->input.data[subj->pos];
+-    if (c == '!' && (subj->flags & FLAG_SKIP_HTML_COMMENT) == 0) {
+-      c = subj->input.data[subj->pos+1];
+-      if (c == '-' && subj->input.data[subj->pos+2] == '-') {
+-	if (subj->input.data[subj->pos+3] == '>') {
+-	  matchlen = 4;
+-	} else if (subj->input.data[subj->pos+3] == '-' &&
+-                   subj->input.data[subj->pos+4] == '>') {
+-          matchlen = 5;
+-        } else {
+-          matchlen = scan_html_comment(&subj->input, subj->pos + 1);
+-          if (matchlen > 0) {
+-            matchlen += 1; // prefix "<"
+-	  } else { // no match through end of input: set a flag so
+-		   // we don't reparse looking for -->:
+-	    subj->flags |= FLAG_SKIP_HTML_COMMENT;
+-	  }
+-	}
+-      } else if (c == '[') {
+-        if ((subj->flags & FLAG_SKIP_HTML_CDATA) == 0) {
+-          matchlen = scan_html_cdata(&subj->input, subj->pos + 2);
+-          if (matchlen > 0) {
+-            // The regex doesn't require the final "]]>". But if we're not at
+-            // the end of input, it must come after the match. Otherwise,
+-            // disable subsequent scans to avoid quadratic behavior.
+-            matchlen += 5; // prefix "![", suffix "]]>"
+-            if (subj->pos + matchlen > subj->input.len) {
+-              subj->flags |= FLAG_SKIP_HTML_CDATA;
+-              matchlen = 0;
+-            }
+-          }
+-        }
+-      } else if ((subj->flags & FLAG_SKIP_HTML_DECLARATION) == 0) {
+-        matchlen = scan_html_declaration(&subj->input, subj->pos + 1);
+-        if (matchlen > 0) {
+-          matchlen += 2; // prefix "!", suffix ">"
+-          if (subj->pos + matchlen > subj->input.len) {
+-            subj->flags |= FLAG_SKIP_HTML_DECLARATION;
+-            matchlen = 0;
+-          }
+-        }
+-      }
+-    } else if (c == '?') {
+-      if ((subj->flags & FLAG_SKIP_HTML_PI) == 0) {
+-        // Note that we allow an empty match.
+-        matchlen = scan_html_pi(&subj->input, subj->pos + 1);
+-        matchlen += 3; // prefix "?", suffix "?>"
+-        if (subj->pos + matchlen > subj->input.len) {
+-          subj->flags |= FLAG_SKIP_HTML_PI;
+-          matchlen = 0;
+-        }
+-      }
++    if (c == '!' || c == '?') {
++      matchlen = scan_markup(subj);
+     } else {
+       matchlen = scan_html_tag(&subj->input, subj->pos);
+     }
+@@ -1028,7 +1059,7 @@
+       }
+     } else {
+       advance(subj);
+-      length++;
++      length += (c & 0xC0) != 0x80; // count characters, not bytes
+     }
+     if (length > MAX_LINK_LABEL_LENGTH) {
+       goto noMatch;
+@@ -1068,7 +1099,7 @@
+         break;
+       --nb_p;
+       ++i;
+-    } else if (cmark_isspace(input->data[i])) {
++    } else if (input->data[i] <= ' ' || input->data[i] == 0x7F) {
+       if (i == offset) {
+         return -1;
+       }
+@@ -1098,7 +1129,8 @@
+       if (input->data[i] == '>') {
+         ++i;
+         break;
+-      } else if (input->data[i] == '\\')
++      } else if (input->data[i] == '\\' && i + 1 < input->len &&
++                 cmark_ispunct(input->data[i + 1]))
+         i += 2;
+       else if (input->data[i] == '\n' || input->data[i] == '<')
+         return -1;
+@@ -1148,7 +1180,7 @@
+   // Now we check to see if it's a link/image.
+   is_image = opener->image;
+ 
+-  if (!is_image && subj->no_link_openers) {
++  if (!is_image && !opener->active) {
+     // take delimiter off stack
+     pop_bracket(subj);
+     return make_str(subj, subj->pos - 1, subj->pos - 1, cmark_chunk_literal("]"));
+@@ -1169,7 +1201,7 @@
+     // ensure there are spaces btw url and title
+     endtitle = (starttitle == endurl)
+                    ? starttitle
+-                   : starttitle + scan_link_title(&subj->input, starttitle);
++                   : starttitle + scan_title(&subj->input, starttitle);
+ 
+     endall = endtitle + scan_spacechars(&subj->input, endtitle);
+ 
+@@ -1194,6 +1226,9 @@
+   // skip spaces
+   raw_label = cmark_chunk_literal("");
+   found_label = link_label(subj, &raw_label);
++  if (raw_label.len == 0 && subj->pos > initial_pos + 2) {
++    found_label = false; // [ ] is neither a label nor []
++  }
+   if (!found_label) {
+     // If we have a shortcut reference link, back up
+     // to before the spaces we skipped.
+@@ -1253,7 +1288,9 @@
+   // we get a new opener. (This code can be removed if we decide to allow links
+   // inside links.)
+   if (!is_image) {
+-    subj->no_link_openers = true;
++    for (opener = subj->last_bracket; opener && opener->active;
++         opener = opener->previous)
++      opener->active = false;
+   }
+ 
+   return NULL;
+@@ -1391,7 +1428,8 @@
+ 
+     // if we're at a newline, strip trailing spaces.
+     if (S_is_line_end_char(peek_char(subj))) {
+-      cmark_chunk_rtrim(&contents);
++      while (contents.len > 0 && contents.data[contents.len - 1] == ' ')
++        contents.len--;
+     }
+ 
+     new_inl = make_str(subj, startpos, endpos - 1, contents);
+@@ -1473,7 +1511,7 @@
+   // parse optional link_title
+   beforetitle = subj.pos;
+   spnl(&subj);
+-  matchlen = subj.pos == beforetitle ? 0 : scan_link_title(&subj.input, subj.pos);
++  matchlen = subj.pos == beforetitle ? 0 : scan_title(&subj.input, subj.pos);
+   if (matchlen) {
+     title = cmark_chunk_dup(&subj.input, subj.pos, matchlen);
+     subj.pos += matchlen;
+@@ -1487,6 +1525,7 @@
+   if (!skip_line_end(&subj)) {
+     if (matchlen) { // try rewinding before title
+       subj.pos = beforetitle;
++      title = cmark_chunk_literal("");
+       skip_spaces(&subj);
+       if (!skip_line_end(&subj)) {
+         return 0;
+--- a/node.h
++++ b/node.h
+@@ -24,7 +24,7 @@
+ 
+ typedef struct {
+   unsigned char *info;
+-  uint8_t fence_length;
++  bufsize_t fence_length;
+   uint8_t fence_offset;
+   unsigned char fence_char;
+   int8_t fenced;
+--- a/parser.h
++++ b/parser.h
+@@ -10,7 +10,7 @@
+ extern "C" {
+ #endif
+ 
+-#define MAX_LINK_LABEL_LENGTH 1000
++#define MAX_LINK_LABEL_LENGTH 999
+ 
+ struct cmark_parser {
+   struct cmark_mem *mem;
+--- a/references.c
++++ b/references.c
+@@ -117,8 +117,11 @@
+   cmark_reference **ref = NULL;
+   cmark_reference *r = NULL;
+   unsigned char *norm;
++  bufsize_t i, length = 0;
+ 
+-  if (label->len < 1 || label->len > MAX_LINK_LABEL_LENGTH)
++  for (i = 0; i < label->len; ++i)
++    length += (label->data[i] & 0xC0) != 0x80; // count characters, not bytes
++  if (length < 1 || length > MAX_LINK_LABEL_LENGTH)
+     return NULL;
+ 
+   if (map == NULL || !map->size)
+--- a/utf8.c
++++ b/utf8.c
+@@ -272,6 +272,8 @@
+ int cmark_utf8proc_is_punctuation_or_symbol(int32_t uc) {
+   if (uc < 128) {
+     return cmark_ispunct((char)uc);
++  } else if ((uc >= 0x2FFC && uc <= 0x2FFF) || uc == 0x31EF) {
++    return 1; // new in Unicode 15.1
+   } else {
+     return (
+         uc > 128 &&

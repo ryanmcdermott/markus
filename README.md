@@ -21,17 +21,20 @@ Throughput compared to cmark 0.31.1. The output is identical in all cases.
 
 | Input | Size | cmark | `MarkdownToHtml` | `Parse` + `RenderHtml` |
 |-------|-----:|------:|-----------------:|-----------------------:|
-| [Pro Git](https://github.com/progit/progit), all languages | 11 MB | 166 MB/s | 1075 MB/s (**6.5x**) | 366 MB/s (**2.2x**) |
-| Pro Git, English | 502 KB | 221 MB/s | 1355 MB/s (**6.1x**) | 635 MB/s (**2.9x**) |
-| CommonMark spec | 205 KB | 103 MB/s | 690 MB/s (**6.7x**) | 338 MB/s (**3.3x**) |
-| cmark's changelog | 79 KB | 95 MB/s | 968 MB/s (**10.2x**) | 268 MB/s (**2.8x**) |
-| cmark's 25 [benchmark samples](https://github.com/commonmark/cmark/tree/master/bench/samples), average | | | **8.5x** | **3.7x** |
-| The slowest of these samples | | | **2.6x** | **2.0x** |
+| [Pro Git](https://github.com/progit/progit), all languages | 11 MB | 169 MB/s | 1100 MB/s (**6.5x**) | 404 MB/s (**2.4x**) |
+| Pro Git, English | 502 KB | 226 MB/s | 1346 MB/s (**6.0x**) | 647 MB/s (**2.9x**) |
+| CommonMark spec | 205 KB | 103 MB/s | 694 MB/s (**6.8x**) | 339 MB/s (**3.3x**) |
+| cmark's changelog | 79 KB | 95 MB/s | 901 MB/s (**9.5x**) | 267 MB/s (**2.8x**) |
+| cmark's 25 [benchmark samples](https://github.com/commonmark/cmark/tree/master/bench/samples), average | | | **8.6x** | **3.8x** |
+| The slowest of these samples | | | **2.8x** | **2.2x** |
 
 Both libraries were compiled with GCC 13 at `-O3` and timed in one process on a
 2.3 GHz Xeon virtual machine. Each number is the best of several runs; expect
 yours to vary by several percent. The samples are repeated 200 times each, and
 their average is the geometric mean.
+
+`make bench` repeats this comparison on your machine. The first time, it
+downloads Pro Git, which is also what cmark's own benchmark uses.
 
 The command-line tool takes about 0.5 ms longer to start than cmark's. It is
 slower for input below roughly 130 KB, and faster above that. Linking the C++
@@ -199,6 +202,24 @@ git submodule update --init
 bazel build main
 ./run_tests.sh
 ```
+
+There is also a fuzz test. It makes up documents and checks that markus converts
+them like cmark does, with and without SIMD and by way of the AST, while
+AddressSanitizer and UndefinedBehaviorSanitizer look for memory errors and the
+like:
+
+```bash
+# Run for a minute
+make fuzz
+
+# Run longer, or repeat a run with the seed that it printed
+make fuzz FUZZ_SECONDS=600
+make fuzz FUZZ_SEED=1234567890
+```
+
+If a document fails, it is made as short as possible and printed. In some rare
+cases cmark does not follow the specification. [`cmark.patch`](cmark.patch)
+lists them, and fixes them in the copy of cmark that the test uses.
 
 ## Supported Markdown Features
 
