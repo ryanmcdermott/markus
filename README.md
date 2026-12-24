@@ -1,24 +1,41 @@
 # markus
 
-Vibe coded single-header C++20 Markdown parser that converts Markdown 
-to HTML. Implements the [CommonMark specification](https://spec.commonmark.org/) 
-with zero external dependencies.
-
-_Vibe coded with Claude Opus 4.5_
-
-> [!CAUTION]
-> DO NOT USE IN PRODUCTION. This is completely vibe coded and has not undergone
-any reviews for memory safety.
+Single-header C++20 Markdown parser that converts Markdown to HTML. Implements
+the [CommonMark specification](https://spec.commonmark.org/) with zero external
+dependencies, and is several times faster than
+[cmark](https://github.com/commonmark/cmark), the C reference implementation.
 
 ## Features
 
 - **Single Header**: Just include `markus.h` - no linking required
 - **Zero Dependencies**: Uses only the C++20 standard library
-- **CommonMark Compliant**: Passes the full CommonMark spec test suite (655 tests)
-- **High Performance**: Data-oriented design with SIMD scanning; faster than cmark ([numbers](#performance))
+- **CommonMark Compliant**: Passes the full CommonMark spec test suite (652 tests)
+- **High Performance**: Data-oriented design with SIMD scanning ([comparison with cmark](#performance))
 - **Full Unicode Support**: UTF-8 encoding/decoding, case folding, punctuation detection
 - **AST Access**: Parse to an Abstract Syntax Tree for inspection or custom rendering
 - **Google Style**: Clean, readable codebase following Google C++ Style Guide
+
+## Performance
+
+Throughput compared to cmark 0.31.1. The output is identical in all cases.
+
+| Input | Size | cmark | `MarkdownToHtml` | `Parse` + `RenderHtml` |
+|-------|-----:|------:|-----------------:|-----------------------:|
+| [Pro Git](https://github.com/progit/progit), all languages | 11 MB | 166 MB/s | 1075 MB/s (**6.5x**) | 366 MB/s (**2.2x**) |
+| Pro Git, English | 502 KB | 221 MB/s | 1355 MB/s (**6.1x**) | 635 MB/s (**2.9x**) |
+| CommonMark spec | 205 KB | 103 MB/s | 690 MB/s (**6.7x**) | 338 MB/s (**3.3x**) |
+| cmark's changelog | 79 KB | 95 MB/s | 968 MB/s (**10.2x**) | 268 MB/s (**2.8x**) |
+| cmark's 25 [benchmark samples](https://github.com/commonmark/cmark/tree/master/bench/samples), average | | | **8.5x** | **3.7x** |
+| The slowest of these samples | | | **2.6x** | **2.0x** |
+
+Both libraries were compiled with GCC 13 at `-O3` and timed in one process on a
+2.3 GHz Xeon virtual machine. Each number is the best of several runs; expect
+yours to vary by several percent. The samples are repeated 200 times each, and
+their average is the geometric mean.
+
+The command-line tool takes about 0.5 ms longer to start than cmark's. It is
+slower for input below roughly 130 KB, and faster above that. Linking the C++
+library statically avoids most of the delay (see [With Make](#with-make)).
 
 ## Quick Start
 
@@ -116,6 +133,27 @@ bazel build main
 echo "# Hello" | bazel-bin/main
 ```
 
+### With Make
+
+If you don't have Bazel, you can use the `Makefile` instead. It only needs a
+C++20 compiler:
+
+```bash
+# Build the CLI tool
+make
+
+# Run the CLI tool
+echo "# Hello" | ./main
+
+# Rebuild it with another compiler or other flags
+make clean
+make CXX=clang++ CXXFLAGS=-O2
+
+# With GCC: link the C++ library statically, so that the CLI tool starts faster
+make clean
+make LDFLAGS="-static-libstdc++ -static-libgcc"
+```
+
 ### With Other Build Systems
 
 Since markus is a header-only library, simply add `markus.h` to your include 
@@ -131,7 +169,8 @@ cl /std:c++20 /O2 your_program.cc
 
 ## Command-Line Tool
 
-The included `main.cc` provides a simple CLI for converting Markdown:
+The included `main.cc` provides a simple CLI for converting Markdown. If you
+built it with Make, run `./main` instead of `bazel-bin/main`:
 
 ```bash
 # Convert Markdown from stdin to HTML
@@ -148,10 +187,16 @@ echo "# Title" | bazel-bin/main --ast
 
 ## Testing
 
-The test suite uses the official CommonMark spec tests:
+The test suite uses the official CommonMark spec tests, which are part of the
+`commonmark-spec` submodule. Running them requires Python 3:
 
 ```bash
-# Run all 655 CommonMark spec tests
+# With Make. This also builds the CLI tool and fetches the submodule if needed.
+make test
+
+# With Bazel
+git submodule update --init
+bazel build main
 ./run_tests.sh
 ```
 
@@ -189,26 +234,7 @@ The test suite uses the official CommonMark spec tests:
 [ref]: https://example.com "Optional Title"
 ```
 
-## Performance
-
-Throughput in MB/s, compared to cmark 0.31.1 (`cmark_markdown_to_html`), with
-identical output:
-
-| Input | Size | cmark | `MarkdownToHtml` | `Parse` + `RenderHtml` |
-|-------|-----:|------:|-----------------:|-----------------------:|
-| [Pro Git](https://github.com/progit/progit), all languages | 11 MB | 166 | 1075 (6.5x) | 366 (2.3x) |
-| Pro Git, English | 502 KB | 208 | 1355 (6.5x) | 635 (2.9x) |
-| CommonMark spec | 205 KB | 98 | 682 (7.0x) | 337 (3.3x) |
-| cmark's changelog | 79 KB | 91 | 968 (10.6x) | 268 (2.8x) |
-
-On cmark's 25 [benchmark samples](https://github.com/commonmark/cmark/tree/master/bench/samples),
-each repeated 200 times, `MarkdownToHtml` is 3.1x to 24x as fast as cmark (9.2x
-on average), and `Parse` + `RenderHtml` 2.0x to 11x (3.8x on average).
-
-Both libraries were compiled with GCC 13 at `-O3` and timed in one process on a
-2.3 GHz Xeon virtual machine; expect results to vary by several percent. The
-command-line tool also has to start up and read its input, which takes longer
-than converting a small file does.
+## Design
 
 The implementation is data oriented:
 
