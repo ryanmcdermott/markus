@@ -1,5 +1,7 @@
+#include <array>
+#include <cstddef>
+#include <cstdio>
 #include <iostream>
-#include <sstream>
 #include <string>
 
 #include "markus.h"
@@ -16,10 +18,15 @@ void PrintUsage(const char* program_name) {
   std::cerr << "  --help   Show this help message\n";
 }
 
+// Uses fread() because std::cin.rdbuf() hands over one character at a time,
+// which takes longer than converting the text does.
 std::string ReadStdin() {
-  std::stringstream buffer;
-  buffer << std::cin.rdbuf();
-  return buffer.str();
+  std::string input;
+  std::array<char, 65536> block;
+  while (const size_t size = std::fread(block.data(), 1, block.size(), stdin)) {
+    input.append(block.data(), size);
+  }
+  return input;
 }
 
 }  // namespace
