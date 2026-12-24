@@ -1115,7 +1115,7 @@ class ReferenceTable {
     keys_.Truncate(static_cast<uint32_t>(
         std::unique(keys_.begin(), keys_.end(), same_label) - keys_.begin()));
     // Index the sorted keys by the leading bits of their hash.
-    index_bits_ = std::bit_width(keys_.size());
+    index_bits_ = static_cast<int>(std::bit_width(keys_.size()));
     const uint32_t buckets = uint32_t{1} << index_bits_;
     uint32_t* const index = index_.Extend(buckets + 1);
     uint32_t key = 0;
@@ -1456,7 +1456,7 @@ inline constexpr std::array<uint64_t, 256> kBlockTagSet = [] {
   std::array<uint64_t, 256> set{};
   for (std::string_view name : kBlockTags) {
     const uint64_t packed = PackTagName(name);
-    size_t i = packed % 251;
+    size_t i = static_cast<size_t>(packed % 251);
     while (set[i] != 0) i = (i + 1) % set.size();
     set[i] = packed;
   }
@@ -1466,7 +1466,7 @@ inline constexpr std::array<uint64_t, 256> kBlockTagSet = [] {
 constexpr bool IsBlockTag(std::string_view name) {
   const uint64_t packed = PackTagName(name);
   if (packed == 0) return false;
-  size_t i = packed % 251;
+  size_t i = static_cast<size_t>(packed % 251);
   while (kBlockTagSet[i] != 0 && kBlockTagSet[i] != packed) {
     i = (i + 1) % kBlockTagSet.size();
   }
