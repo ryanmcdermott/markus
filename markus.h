@@ -956,10 +956,11 @@ inline bool IsLabel(std::string_view text) {
 inline const char* ScanLabel(const char* p, const char* end) {
   constexpr ptrdiff_t kMaxBytes = 999 * 4;
   if (end - p > kMaxBytes) end = p + kMaxBytes + 1;
-  for (; p < end; ++p) {
+  while (p < end) {
     if (*p == ']') return p;
     if (*p == '[') return nullptr;
     if (*p == '\\' && p + 1 < end && Is(p[1], kPunctuation)) ++p;
+    ++p;
   }
   return nullptr;
 }
@@ -969,28 +970,32 @@ inline const char* ScanDestination(const char* p, const char* end,
                                    std::string_view* destination) {
   const char* const begin = p;
   if (p < end && *p == '<') {
-    for (++p; p < end && *p != '\n' && *p != '<'; ++p) {
+    ++p;
+    while (p < end && *p != '\n' && *p != '<') {
       if (*p == '>') {
         *destination = TextBetween(begin + 1, p);
         return p + 1;
       }
       if (*p == '\\' && p + 1 < end && Is(p[1], kPunctuation)) ++p;
+      ++p;
     }
     return nullptr;
   }
   constexpr int kMaxNesting = 32;
   int nesting = 0;
-  for (; p < end; ++p) {
-    if (!Is(*p, kDestination)) continue;
-    if (*p == '\\') {
-      if (p + 1 < end && Is(p[1], kPunctuation)) ++p;
-    } else if (*p == '(') {
-      if (++nesting > kMaxNesting) return nullptr;
-    } else if (*p == ')' && nesting > 0) {
-      --nesting;
-    } else {
-      break;  // A space, a control character, or the end of an inline link.
+  while (p < end) {
+    if (Is(*p, kDestination)) {
+      if (*p == '\\') {
+        if (p + 1 < end && Is(p[1], kPunctuation)) ++p;
+      } else if (*p == '(') {
+        if (++nesting > kMaxNesting) return nullptr;
+      } else if (*p == ')' && nesting > 0) {
+        --nesting;
+      } else {
+        break;  // A space, a control character, or the end of an inline link.
+      }
     }
+    ++p;
   }
   // Only an inline link may have an empty destination: "[a]()".
   if (nesting != 0 || (p == begin && (p == end || *p != ')'))) return nullptr;
@@ -1006,13 +1011,14 @@ inline const char* ScanTitle(const char* p, const char* end,
   if (open != '"' && open != '\'' && open != '(') return nullptr;
   const char close = open == '(' ? ')' : open;
   const char* const begin = ++p;
-  for (; p < end; ++p) {
+  while (p < end) {
     if (*p == close) {
       *title = TextBetween(begin, p);
       return p + 1;
     }
     if (*p == '(' && open == '(') return nullptr;
     if (*p == '\\' && p + 1 < end) ++p;
+    ++p;
   }
   return nullptr;
 }
@@ -1411,16 +1417,19 @@ inline std::string_view SkipByteOrderMark(std::string_view source) {
 // to U+FFFD.
 inline void NormalizeSource(std::string_view source, std::string* out) {
   size_t copied = 0;
-  for (size_t i = 0; i < source.size(); ++i) {
-    if (source[i] != '\r' && source[i] != '\0') continue;
-    out->append(source.data() + copied, i - copied);
-    if (source[i] == '\0') {
-      out->append("\xEF\xBF\xBD");
-    } else {
-      out->append("\n");
-      if (i + 1 < source.size() && source[i + 1] == '\n') ++i;
+  size_t i = 0;
+  while (i < source.size()) {
+    if (source[i] == '\r' || source[i] == '\0') {
+      out->append(source.data() + copied, i - copied);
+      if (source[i] == '\0') {
+        out->append("\xEF\xBF\xBD");
+      } else {
+        out->append("\n");
+        if (i + 1 < source.size() && source[i + 1] == '\n') ++i;
+      }
+      copied = i + 1;
     }
-    copied = i + 1;
+    ++i;
   }
   out->append(source.data() + copied, source.size() - copied);
 }
@@ -1631,7 +1640,7 @@ class BlockPass {
     // Step 1: match the prefixes of the open containers.
     const uint32_t depth = containers_.size();
     uint32_t matched = 0;
-    for (; matched < depth; ++matched) {
+    while (matched < depth) {
       const Container& container = containers_[matched];
       if (container.kind == BlockKind::kItemOpen) {
         if (line.blank()) {
@@ -1654,6 +1663,7 @@ class BlockPass {
         if (!AtQuote(line)) break;
         SkipQuoteMarker(&line);
       }
+      ++matched;
     }
     const bool all_matched = matched == depth;
     if (all_matched && leaf_ > Leaf::kParagraph && ContinueLeaf(&line)) return;
@@ -2895,7 +2905,12 @@ class InlinePass {
 struct MarkHtml {
   char text[15];
   uint8_t size;
+
+  MARKUS_ALWAYS_INLINE_ Vec16 Load() const {
+    return Vec16::Load(reinterpret_cast<const char*>(this));
+  }
 };
+static_assert(sizeof(MarkHtml) == 16);
 
 constexpr MarkHtml MakeMarkHtml(std::string_view text) {
   MarkHtml html{};
@@ -3000,7 +3015,7 @@ class HtmlWriter {
       p += plain;
       cursor_ += plain;
       const MarkHtml& html = kEscapes[(static_cast<uint8_t>(*p) >> 1) & 15];
-      Vec16::Load(html.text).Store(cursor_);
+      html.Load().Store(cursor_);
       cursor_ += html.size;
       escaped_end = ++p;
     }
@@ -3333,7 +3348,8 @@ class TapeRenderer {
     uint32_t pos = 0;
     char* cursor = html_.cursor();
     const Mark* const end = inlines_.marks().end();
-    for (const Mark* mark = inlines_.marks().begin(); mark != end; ++mark) {
+    const Mark* mark = inlines_.marks().begin();
+    while (mark != end) {
       const uint32_t plain = mark->begin - pos;
       if (plain > 32 || cursor > html_.limit()) [[unlikely]] {
         html_.set_cursor(cursor);
@@ -3348,7 +3364,7 @@ class TapeRenderer {
       pos = mark->end;
       if (mark->kind < MarkKind::kLinkOpen) {
         const MarkHtml& html = kMarkHtml[static_cast<size_t>(mark->kind)];
-        Vec16::Load(html.text).Store(cursor);
+        html.Load().Store(cursor);
         cursor += html.size;
       } else {
         html_.set_cursor(cursor);
@@ -3356,6 +3372,7 @@ class TapeRenderer {
         pos = mark->end;
         cursor = html_.cursor();
       }
+      ++mark;
     }
     html_.set_cursor(cursor);
     html_.Append(content.substr(pos));
@@ -3537,7 +3554,7 @@ class InlineBuilder {
     has_line_breaks_ = text.line_count > 1;
     plain_begin_ = 0;
     ids_.Clear();
-    for (; mark != end; ++mark) mark = AddMark(mark);
+    while (mark != end) mark = AddMark(mark) + 1;
     EndText(text.size);
     return {ids_.begin(), ids_.end()};
   }
@@ -3704,14 +3721,19 @@ class InlineBuilder {
     parents_.Push({ids_.size(), 0});
     const uint32_t end = mark.end - 1;
     plain_begin_ = mark.begin + 1;
-    for (uint32_t pos = plain_begin_; pos < end; ++pos) {
-      if (text_[pos] != '&') continue;
-      const Entity entity = ParseEntity(text_ + pos, text_ + end);
-      if (entity.length == 0) continue;
-      EndText(pos);
-      AddEntity(pos, entity);
-      plain_begin_ = pos + entity.length;
-      pos = plain_begin_ - 1;
+    uint32_t pos = plain_begin_;
+    while (pos < end) {
+      if (text_[pos] == '&') {
+        const Entity entity = ParseEntity(text_ + pos, text_ + end);
+        if (entity.length != 0) {
+          EndText(pos);
+          AddEntity(pos, entity);
+          plain_begin_ = pos + entity.length;
+          pos = plain_begin_;
+          continue;
+        }
+      }
+      ++pos;
     }
     EndText(end);
     plain_begin_ = mark.end;

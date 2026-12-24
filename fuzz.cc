@@ -668,6 +668,7 @@ bool Fails(const std::string& document) {
     const int null = open("/dev/null", O_WRONLY);
     dup2(null, STDOUT_FILENO);
     dup2(null, STDERR_FILENO);
+    close(null);
     LimitTime(2);
     return !Check(document).has_value();
   });
