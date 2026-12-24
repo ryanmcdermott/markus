@@ -2449,7 +2449,11 @@ class InlinePass {
     bool has_bracket_inside;
   };
 
-  void Add(MarkKind kind, uint32_t begin, uint32_t end, uint32_t value = 0) {
+  // The small functions that Run() needs most often are always inlined. By
+  // default, the size of the whole program can decide that, and calling them
+  // costs up to 15% of the speed.
+  MARKUS_ALWAYS_INLINE_ void Add(MarkKind kind, uint32_t begin, uint32_t end,
+                                 uint32_t value = 0) {
     marks_.Push({begin, end, value, kind});
   }
 
@@ -2465,7 +2469,7 @@ class InlinePass {
   // The Parse functions handle the special character at `pos`. They return the
   // position after everything that they consumed.
 
-  uint32_t ParseBackslash(uint32_t pos) {
+  MARKUS_ALWAYS_INLINE_ uint32_t ParseBackslash(uint32_t pos) {
     if (pos + 1 == size_) return pos + 1;
     const char c = text_[pos + 1];
     if (c == '\n') {
@@ -2510,7 +2514,7 @@ class InlinePass {
 
   // Handles a newline after a space. `floor` is where the plain text before it
   // begins.
-  void AddLineBreak(uint32_t pos, uint32_t floor) {
+  MARKUS_ALWAYS_INLINE_ void AddLineBreak(uint32_t pos, uint32_t floor) {
     uint32_t begin = pos;
     while (begin > floor && text_[begin - 1] == ' ') --begin;
     Add(pos - begin >= 2 ? MarkKind::kHardBreak : MarkKind::kSoftBreak, begin,
@@ -2766,7 +2770,7 @@ class InlinePass {
 
   // --- Links and images ------------------------------------------------------
 
-  void OpenBracket(uint32_t pos, bool is_image) {
+  MARKUS_ALWAYS_INLINE_ void OpenBracket(uint32_t pos, bool is_image) {
     if (!brackets_.empty()) brackets_.back().has_bracket_inside = true;
     Bracket bracket;
     bracket.mark = marks_.size();
