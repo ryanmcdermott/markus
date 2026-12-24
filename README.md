@@ -8,14 +8,14 @@ _Vibe coded with Claude Opus 4.5_
 
 > [!CAUTION]
 > DO NOT USE IN PRODUCTION. This is completely vibe coded and has not undergone
-any reviews for memory safety. Its performance is also 2-3x slower than cmark.
+any reviews for memory safety.
 
 ## Features
 
 - **Single Header**: Just include `markus.h` - no linking required
 - **Zero Dependencies**: Uses only the C++20 standard library
 - **CommonMark Compliant**: Passes the full CommonMark spec test suite (655 tests)
-- **High Performance**: Arena allocator, SIMD-friendly algorithms, and lookup tables
+- **High Performance**: Data-oriented design with SIMD scanning; faster than cmark ([numbers](#performance))
 - **Full Unicode Support**: UTF-8 encoding/decoding, case folding, punctuation detection
 - **AST Access**: Parse to an Abstract Syntax Tree for inspection or custom rendering
 - **Google Style**: Clean, readable codebase following Google C++ Style Guide
@@ -25,6 +25,8 @@ any reviews for memory safety. Its performance is also 2-3x slower than cmark.
 ### Basic Usage
 
 ```cpp
+#include <iostream>
+
 #include "markus.h"
 
 int main() {
@@ -43,6 +45,8 @@ Output:
 ### AST Access
 
 ```cpp
+#include <iostream>
+
 #include "markus.h"
 
 int main() {
@@ -187,12 +191,32 @@ The test suite uses the official CommonMark spec tests:
 
 ## Performance
 
-Markus is optimized for speed through several techniques:
+Throughput in MB/s, compared to cmark 0.31.1 (`cmark_markdown_to_html`), with
+identical output:
 
-- **Arena Allocator**: Uses `std::pmr::monotonic_buffer_resource` with a 128 MiB pre-allocated buffer to minimize allocation overhead
-- **String Views**: Avoids unnecessary string copies using `std::string_view`
-- **Lookup Tables**: O(1) character classification for punctuation, whitespace, and HTML escaping
-- **SIMD-Friendly Algorithms**: Scanning functions process 8 bytes at a time for auto-vectorization
+| Input | Size | cmark | `MarkdownToHtml` | `Parse` + `RenderHtml` |
+|-------|-----:|------:|-----------------:|-----------------------:|
+| [Pro Git](https://github.com/progit/progit), all languages | 11 MB | 166 | 1075 (6.5x) | 366 (2.3x) |
+| Pro Git, English | 502 KB | 208 | 1355 (6.5x) | 635 (2.9x) |
+| CommonMark spec | 205 KB | 98 | 682 (7.0x) | 337 (3.3x) |
+| cmark's changelog | 79 KB | 91 | 968 (10.6x) | 268 (2.8x) |
+
+On cmark's 25 [benchmark samples](https://github.com/commonmark/cmark/tree/master/bench/samples),
+each repeated 200 times, `MarkdownToHtml` is 3.1x to 24x as fast as cmark (9.2x
+on average), and `Parse` + `RenderHtml` 2.0x to 11x (3.8x on average).
+
+Both libraries were compiled with GCC 13 at `-O3` and timed in one process on a
+2.3 GHz Xeon virtual machine; expect results to vary by several percent. The
+command-line tool also has to start up and read its input, which takes longer
+than converting a small file does.
+
+The implementation is data oriented:
+
+- **Flat Tapes**: Blocks and inline elements are 16-byte records in arrays, in document order, that refer to the source by 32-bit offsets
+- **Linear Passes**: Lines, blocks, inlines and output are separate passes over these arrays; nothing is recursive
+- **No AST Unless Asked**: `MarkdownToHtml` renders straight from the tapes, and `Parse` builds the AST from the same ones
+- **SIMD Scanning**: Finds the interesting characters 16 or 64 at a time with SSE2 or NEON; define `MARKUS_NO_SIMD` for portable code
+- **Few Allocations**: Working memory starts on the stack and is reused; results use `std::pmr::get_default_resource()`
 - **Compact Node Storage**: AST nodes use 32-bit IDs instead of pointers
 
 ## Unicode Support
