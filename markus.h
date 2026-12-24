@@ -17,7 +17,7 @@
 //
 //   source text --LineIndex---> line ends
 //               --BlockPass---> block tape + source spans + link references
-//               --InlinePass--> mark tape (reused for every leaf block)
+//               --InlinePass--> mark tape
 //               --> HTML        (MarkdownToHtml: no AST is built)
 //               --> Document    (Parse)
 //
@@ -30,8 +30,11 @@
 //   from the source; everything between two marks is copied verbatim.
 // * Bytes are classified 16 or 64 at a time (SSE2, NEON, or portable code) and
 //   only the interesting ones reach the state machines.
-// * Arrays start out inside their owner and keep their capacity, so a small
-//   document only allocates its result.
+// * MarkdownToHtml() renders each leaf block right after marking it, so one
+//   short mark tape is reused and stays in the cache. Parse() marks all blocks
+//   first; the tapes then tell how many nodes to allocate at once.
+// * Arrays start out inside their owner and keep their capacity, so converting
+//   a small document only allocates the result.
 //
 // All functions are reentrant: there is no global mutable state. Results are
 // allocated from std::pmr::get_default_resource().
@@ -325,7 +328,7 @@ struct Document {
 
   // Owns the text that the inline nodes made by Parse() view into. Copies of a
   // document share it, so they stay valid independently of each other.
-  std::shared_ptr<const void> text;
+  std::shared_ptr<const std::pmr::string> text;
 
   // Add a block to the pool and return its ID
   BlockNodeId AddBlock(BlockNode&& node) {
@@ -412,7 +415,7 @@ class Vec16 {
 #elif defined(MARKUS_NEON_)
     return Vec16(vorrq_u8(a.r_, b.r_));
 #else
-    for (int i = 0; i < 16; ++i) a.r_[i] |= b.r_[i];
+    for (size_t i = 0; i < 16; ++i) a.r_[i] |= b.r_[i];
     return a;
 #endif
   }
@@ -423,7 +426,7 @@ class Vec16 {
 #elif defined(MARKUS_NEON_)
     return Vec16(vandq_u8(a.r_, b.r_));
 #else
-    for (int i = 0; i < 16; ++i) a.r_[i] &= b.r_[i];
+    for (size_t i = 0; i < 16; ++i) a.r_[i] &= b.r_[i];
     return a;
 #endif
   }
@@ -434,7 +437,7 @@ class Vec16 {
 #elif defined(MARKUS_NEON_)
     return Vec16(veorq_u8(a.r_, b.r_));
 #else
-    for (int i = 0; i < 16; ++i) a.r_[i] ^= b.r_[i];
+    for (size_t i = 0; i < 16; ++i) a.r_[i] ^= b.r_[i];
     return a;
 #endif
   }
@@ -479,7 +482,7 @@ class Vec16 {
            static_cast<uint32_t>(vaddv_u8(vget_high_u8(bits))) << 8;
 #else
     uint32_t mask = 0;
-    for (int i = 0; i < 16; ++i) mask |= (r_[i] & 1u) << i;
+    for (size_t i = 0; i < 16; ++i) mask |= (r_[i] & 1u) << i;
     return mask;
 #endif
   }
@@ -545,8 +548,8 @@ enum CharClass : uint16_t {
   kBlank = 1 << 0,         // Space and tab.
   kWhitespace = 1 << 1,    // Space, tab and newline.
   kPunctuation = 1 << 2,   // ASCII punctuation; what a backslash can escape.
-  kDigit = 1 << 3,         //
-  kLetter = 1 << 4,        //
+  kDigit = 1 << 3,         // 0-9.
+  kLetter = 1 << 4,        // A-Z and a-z.
   kTagName = 1 << 5,       // Letters, digits and "-".
   kAttribute = 1 << 6,     // Letters, digits and "_.:-".
   kUnquoted = 1 << 7,      // Allowed in an unquoted attribute value.
@@ -695,7 +698,9 @@ inline constexpr uint32_t kReplacementCharacter = 0xFFFD;
 // Decodes the code point that starts at `p`, which must be before `end`.
 // Returns its length, or 0 if the bytes are not valid UTF-8.
 inline uint32_t DecodeUtf8(const char* p, const char* end, uint32_t* code) {
-  const auto byte = [p](int i) { return static_cast<uint8_t>(p[i]); };
+  const auto byte = [p](int i) {
+    return uint32_t{static_cast<unsigned char>(p[i])};
+  };
   const auto follows = [&byte](int i) { return (byte(i) & 0xC0) == 0x80; };
   const ptrdiff_t left = end - p;
   const uint32_t lead = byte(0);
@@ -879,7 +884,7 @@ inline void AppendUrl(std::string_view url, TextBuffer* out,
   AppendUnescaped(url, out, is_autolink);
   uint32_t unsafe = 0;
   for (uint32_t i = start; i < out->size(); ++i) {
-    unsafe += Is((*out)[i], kUrlSafe) ? 0 : 1;
+    unsafe += Is((*out)[i], kUrlSafe) ? 0u : 1u;
   }
   if (unsafe == 0) return;
   // Expand in place, from the back.
@@ -1279,8 +1284,9 @@ struct Block {
   char marker;    // List: "-", "+" or "*"; "." or ")" if ordered.
   bool tight;     // List: not separated by blank lines.
   uint32_t first_span;
-  uint32_t span_count;
-  uint32_t number;  // List: number of the first item, if ordered.
+  uint32_t count;   // How many spans it has. List: how many items.
+  uint32_t number;  // List: number of the first item, if ordered. Paragraph
+                    // or heading: how many lines it has at most.
 };
 static_assert(sizeof(Block) == 16);
 
@@ -1389,8 +1395,7 @@ inline std::string_view SkipByteOrderMark(std::string_view source) {
 
 // Appends the source with all line endings changed to "\n" and NUL characters
 // to U+FFFD.
-template <typename String>
-void NormalizeSource(std::string_view source, String* out) {
+inline void NormalizeSource(std::string_view source, std::string* out) {
   size_t copied = 0;
   for (size_t i = 0; i < source.size(); ++i) {
     if (source[i] != '\r' && source[i] != '\0') continue;
@@ -1484,7 +1489,7 @@ class BlockPass {
       if (containers_.empty() && leaf_ <= Leaf::kParagraph && begin < end &&
           !Is(source_[begin], kBlockStart)) {
         if (leaf_ == Leaf::kNone) OpenLeaf(Leaf::kParagraph);
-        AddSpan(begin, std::min(end + 1, size_));
+        AddParagraphLine(begin, end);
         continue;
       }
       ProcessLine(begin, end);
@@ -1546,6 +1551,13 @@ class BlockPass {
   MARKUS_ALWAYS_INLINE_ void FindText(Line* line) const {
     uint32_t pos = line->pos;
     uint32_t column = line->column;
+    if (size_ - pos >= 16 && std::memcmp(source_ + pos, "    ", 4) == 0) {
+      // Usually there are only spaces. They cannot go beyond the end.
+      const uint32_t others = ~Vec16::Load(source_ + pos).Equals(' ').Mask();
+      const uint32_t spaces = static_cast<uint32_t>(std::countr_zero(others));
+      pos += spaces;
+      column += spaces;
+    }
     for (; pos < line->end; ++pos) {
       if (source_[pos] == ' ') {
         ++column;
@@ -1561,6 +1573,14 @@ class BlockPass {
 
   // Skips up to `count` columns of indentation.
   MARKUS_ALWAYS_INLINE_ void SkipColumns(Line* line, uint32_t count) const {
+    if (line->text - line->pos == line->indent()) {
+      // Every character is one column wide.
+      count = std::min(count, line->indent());
+      line->pos += count;
+      line->column += count;
+      if (count > 0) line->in_tab = false;
+      return;
+    }
     const uint32_t target = line->column + count;
     while (line->column < target && line->pos < line->text) {
       if (source_[line->pos] == '\t') {
@@ -1647,7 +1667,7 @@ class BlockPass {
       AddChild();
       OpenLeaf(Leaf::kParagraph);
     }
-    AddParagraphLine(line);
+    AddParagraphLine(line.text, line.end);
   }
 
   // Handles a line that belongs to the open code or HTML block. Returns false
@@ -1809,7 +1829,7 @@ class BlockPass {
     if (line->blank()) return true;
     AddChild();
     OpenLeaf(Leaf::kParagraph);
-    AddParagraphLine(*line);
+    AddParagraphLine(line->text, line->end);
     return true;
   }
 
@@ -1875,6 +1895,7 @@ class BlockPass {
       OpenContainer(BlockKind::kListOpen, marker, 0);
       blocks_.back().number = number;
     }
+    ++blocks_[containers_.back().block].count;
     OpenContainer(BlockKind::kItemOpen, 0, indent);
   }
 
@@ -1898,7 +1919,7 @@ class BlockPass {
     block.marker = marker;
     block.tight = true;
     block.first_span = first_span;
-    block.span_count = spans_.size() - first_span;
+    block.count = spans_.size() - first_span;
     block.number = 0;
     blocks_.Push(block);
   }
@@ -1906,6 +1927,7 @@ class BlockPass {
   void OpenLeaf(Leaf leaf) {
     leaf_ = leaf;
     first_span_ = spans_.size();
+    line_count_ = 0;
   }
 
   void CloseLeaf() {
@@ -1940,6 +1962,7 @@ class BlockPass {
     Span& last = spans_.back();
     while (IsBlank(last.end - 1) || source_[last.end - 1] == '\n') --last.end;
     Emit(kind, level, 0, first_span_);
+    blocks_.back().number = line_count_;
   }
 
   void AddHeading(uint32_t level, uint32_t begin, uint32_t end) {
@@ -1955,6 +1978,7 @@ class BlockPass {
     const uint32_t first_span = spans_.size();
     spans_.Push(content);
     Emit(BlockKind::kHeading, level, 0, first_span);
+    blocks_.back().number = 1;
   }
 
   MARKUS_ALWAYS_INLINE_ void AddSpan(uint32_t begin, uint32_t end) {
@@ -1965,8 +1989,10 @@ class BlockPass {
     }
   }
 
-  void AddParagraphLine(const Line& line) {
-    AddSpan(line.text, std::min(line.end + 1, size_));
+  // Adds a line without its indentation.
+  MARKUS_ALWAYS_INLINE_ void AddParagraphLine(uint32_t text, uint32_t end) {
+    AddSpan(text, std::min(end + 1, size_));
+    ++line_count_;
   }
 
   // Adds the rest of a line of code or HTML, with all remaining indentation.
@@ -2195,6 +2221,7 @@ class BlockPass {
   // The open leaf block.
   Leaf leaf_ = Leaf::kNone;
   uint32_t first_span_ = 0;
+  uint32_t line_count_ = 0;  // Of a paragraph.
   uint8_t html_type_ = 0;
   char fence_ = 0;
   uint32_t fence_size_ = 0;
@@ -2300,13 +2327,18 @@ class InlinePass {
  public:
   explicit InlinePass(ReferenceTable* references) : references_(references) {}
 
-  // Parses `size` bytes at `text`. The text must not begin or end with
-  // whitespace. text[-1] and kPadding bytes after the end must be readable.
+  // Drops all marks and links.
+  void Clear() {
+    marks_.Clear();
+    links_.Clear();
+  }
+
+  // Parses `size` bytes at `text` and appends to marks() and links(). The text
+  // must not begin or end with whitespace. text[-1] and kPadding bytes after
+  // the end must be readable.
   void Run(const char* text, uint32_t size) {
     text_ = text;
     size_ = size;
-    marks_.Clear();
-    links_.Clear();
     delimiters_.Clear();
     brackets_.Clear();
     inactive_brackets_ = 0;
@@ -2527,32 +2559,27 @@ class InlinePass {
 
   uint32_t ParseAngle(uint32_t pos) {
     const char* const p = At(pos + 1);
-    const char* const end = End();
-    if (p < end) {
-      const bool is_markup = *p == '!' || *p == '?';
-      const char* match = is_markup ? ScanMarkup(p) : ScanTag(p, end);
-      if (match != nullptr) {
-        Add(MarkKind::kRawHtml, pos, pos, PositionOf(match));
-        return PositionOf(match);
-      }
-      if ((match = ScanUrlAutolink(p, end)) != nullptr) {
-        Add(MarkKind::kUrlAutolink, pos, PositionOf(match));
-        return PositionOf(match);
-      }
-      if ((match = ScanEmailAutolink(p, end)) != nullptr) {
-        Add(MarkKind::kEmailAutolink, pos, PositionOf(match));
-        return PositionOf(match);
-      }
+    const char* match;
+    // Autolinks come first: "<!a@b.c>" could also be a declaration.
+    if ((match = ScanUrlAutolink(p, End())) != nullptr) {
+      Add(MarkKind::kUrlAutolink, pos, PositionOf(match));
+    } else if ((match = ScanEmailAutolink(p, End())) != nullptr) {
+      Add(MarkKind::kEmailAutolink, pos, PositionOf(match));
+    } else if ((match = ScanHtml(p)) != nullptr) {
+      Add(MarkKind::kRawHtml, pos, pos, PositionOf(match));
+    } else {
+      Add(MarkKind::kLess, pos, pos + 1);
+      return pos + 1;
     }
-    Add(MarkKind::kLess, pos, pos + 1);
-    return pos + 1;
+    return PositionOf(match);
   }
 
-  // Scans a comment, processing instruction, declaration or CDATA section. `p`
-  // is after the "<".
-  const char* ScanMarkup(const char* p) {
+  // Scans a tag, comment, processing instruction, declaration or CDATA section.
+  // `p` is after the "<".
+  const char* ScanHtml(const char* p) {
     const std::string_view rest = TextBetween(p, End());
-    if (rest[0] == '?') return FindEnd(p + 1, "?>", kNoInstructionEnd);
+    if (rest.starts_with("?")) return FindEnd(p + 1, "?>", kNoInstructionEnd);
+    if (!rest.starts_with("!")) return ScanTag(p, End());
     if (rest.starts_with("!--")) {
       if (rest.substr(3).starts_with(">")) return p + 4;
       if (rest.substr(3).starts_with("->")) return p + 5;
@@ -2605,10 +2632,12 @@ class InlinePass {
 
   static constexpr std::array<uint8_t, 256> kFlanks = [] {
     std::array<uint8_t, 256> flanks{};
-    for (int c = 0; c < 256; ++c) flanks[c] = c < 0x80 ? kWord : kNotAscii;
-    for (char c : std::string_view(" \t\n\f\r")) flanks[c] = kSpace;
-    for (int c = 0; c < 128; ++c) {
-      if ((kCharClasses[c] & kPunctuation) != 0) flanks[c] = kSymbol;
+    for (size_t c = 0; c < 256; ++c) {
+      const bool is_symbol = (kCharClasses[c] & kPunctuation) != 0;
+      flanks[c] = c >= 0x80 ? kNotAscii : is_symbol ? kSymbol : kWord;
+    }
+    for (char c : std::string_view(" \t\n\f\r")) {
+      flanks[static_cast<unsigned char>(c)] = kSpace;
     }
     return flanks;
   }();
@@ -2641,8 +2670,8 @@ class InlinePass {
   using DelimiterRules = std::array<std::array<std::array<uint8_t, 3>, 3>, 2>;
   static constexpr DelimiterRules kDelimiterRules = [] {
     DelimiterRules rules{};
-    for (int before = 0; before < 3; ++before) {
-      for (int after = 0; after < 3; ++after) {
+    for (size_t before = 0; before < 3; ++before) {
+      for (size_t after = 0; after < 3; ++after) {
         const bool left_flanking =
             after != kSpace && (after != kSymbol || before != kWord);
         const bool right_flanking =
@@ -2671,8 +2700,9 @@ class InlinePass {
     for (uint32_t i = bottom; i < delimiters_.size(); ++i) {
       Delimiters& closer = delimiters_[i];
       if (closer.can_close) {
-        uint32_t& floor = floors[(closer.character == '_' ? 6 : 0) +
-                                 (closer.can_open ? 3 : 0) + closer.length % 3];
+        uint32_t& floor =
+            floors[(closer.character == '_' ? 6u : 0u) +
+                   (closer.can_open ? 3u : 0u) + closer.length % 3];
         while (closer.left > 0) {
           uint32_t count = openers_.size();
           while (count > 0 && openers_[count - 1] >= floor &&
@@ -2838,6 +2868,20 @@ class InlinePass {
 // HTML Output
 // =============================================================================
 
+// A short piece of HTML. The size doubles as padding, so that it can be copied
+// as 16 bytes.
+struct MarkHtml {
+  char text[15];
+  uint8_t size;
+};
+
+constexpr MarkHtml MakeMarkHtml(std::string_view text) {
+  MarkHtml html{};
+  for (size_t i = 0; i < text.size(); ++i) html.text[i] = text[i];
+  html.size = static_cast<uint8_t>(text.size());
+  return html;
+}
+
 // Builds the resulting string in place. Everything that is appended may write
 // up to kSlack bytes more than it needs, which keeps short copies simple.
 class HtmlWriter {
@@ -2900,42 +2944,67 @@ class HtmlWriter {
   template <bool kIsCode = false, bool kIsPadded = false>
   void AppendEscaped(std::string_view text) {
     const char* p = text.data();
-    size_t left = text.size();
-    while (left > 0) {
+    const char* const end = p + text.size();
+    const char* escaped_end = p;  // The end of the last escaped character.
+    while (p != end) {
       Reserve();
-      Vec16 v = kIsPadded || left >= 16 ? Vec16::Load(p)
-                                        : Vec16::LoadPartial(p, left);
-      if constexpr (kIsCode) {
-        v = v ^ (v.Equals('\n') & Vec16::Splat('\n' ^ ' '));
+      const size_t left = static_cast<size_t>(end - p);
+      uint32_t specials;
+      if (left >= 16) {
+        specials = CopyVector<kIsCode>(Vec16::Load(p), cursor_);
+        if (specials == 0) {
+          p += 16;
+          cursor_ += 16;
+          continue;
+        }
+      } else {
+        if constexpr (kIsPadded) {
+          specials = CopyVector<kIsCode>(Vec16::Load(p), cursor_) &
+                     ((uint32_t{1} << left) - 1);
+        } else if (end - escaped_end >= 16) {
+          // Copy the last 16 bytes, some of them for the second time.
+          specials = CopyVector<kIsCode>(Vec16::Load(end - 16),
+                                         cursor_ - (16 - left)) >>
+                     (16 - left);
+        } else {
+          specials = CopyVector<kIsCode>(Vec16::LoadPartial(p, left), cursor_);
+        }
+        if (specials == 0) {
+          cursor_ += left;
+          return;
+        }
       }
-      v.Store(cursor_);
-      // The bit after the last byte stands for the end of the text.
-      const size_t block = std::min<size_t>(left, 16);
-      const uint32_t specials = HtmlSpecials(v).Mask() | uint32_t{1} << block;
-      const uint32_t plain = static_cast<uint32_t>(std::countr_zero(specials));
-      cursor_ += plain;
+      const int plain = std::countr_zero(specials);
       p += plain;
-      left -= plain;
-      if (plain == block) continue;
-      PutEscaped(*p++);
-      --left;
+      cursor_ += plain;
+      const MarkHtml& html = kEscapes[(static_cast<uint8_t>(*p) >> 1) & 15];
+      Vec16::Load(html.text).Store(cursor_);
+      cursor_ += html.size;
+      escaped_end = ++p;
     }
   }
 
  private:
   static constexpr size_t kWindow = 32 * 1024;
 
-  void PutEscaped(char c) {
-    switch (c) {
-      case '"':
-        return Put("&quot;");
-      case '&':
-        return Put("&amp;");
-      case '<':
-        return Put("&lt;");
-      default:
-        return Put("&gt;");
+  // The escapes of " & < >, by bits 1 to 4 of the character.
+  static constexpr std::array<MarkHtml, 16> kEscapes = [] {
+    std::array<MarkHtml, 16> table{};
+    table[('"' >> 1) & 15] = MakeMarkHtml("&quot;");
+    table[('&' >> 1) & 15] = MakeMarkHtml("&amp;");
+    table[('<' >> 1) & 15] = MakeMarkHtml("&lt;");
+    table[('>' >> 1) & 15] = MakeMarkHtml("&gt;");
+    return table;
+  }();
+
+  // Writes 16 bytes and returns which of them have to be escaped.
+  template <bool kIsCode>
+  static MARKUS_ALWAYS_INLINE_ uint32_t CopyVector(Vec16 v, char* out) {
+    if constexpr (kIsCode) {
+      v = v ^ (v.Equals('\n') & Vec16::Splat('\n' ^ ' '));
     }
+    v.Store(out);
+    return HtmlSpecials(v).Mask();
   }
 
   // The string's size is always ahead of the cursor. It grows in small steps,
@@ -2959,19 +3028,11 @@ class HtmlWriter {
   char* limit_ = nullptr;
 };
 
-// What simple marks stand for in HTML. The size doubles as padding, so that an
-// entry can be copied as 16 bytes.
-struct MarkHtml {
-  char text[15];
-  uint8_t size;
-};
-
+// What simple marks stand for in HTML.
 inline constexpr std::array<MarkHtml, 32> kMarkHtml = [] {
   std::array<MarkHtml, 32> table{};
   const auto set = [&table](MarkKind kind, std::string_view text) {
-    MarkHtml& entry = table[static_cast<size_t>(kind)];
-    for (size_t i = 0; i < text.size(); ++i) entry.text[i] = text[i];
-    entry.size = static_cast<uint8_t>(text.size());
+    table[static_cast<size_t>(kind)] = MakeMarkHtml(text);
   };
   set(MarkKind::kQuote, "&quot;");
   set(MarkKind::kAmpersand, "&amp;");
@@ -3062,26 +3123,29 @@ inline const Mark* AppendImageText(const char* text, const Mark* open,
 }
 
 // Calls `append` with consecutive pieces of the text of a block, starting at
-// its span number `skip`.
+// its span number `skip`. Pieces that are not in the source are followed by at
+// least 16 readable bytes.
 template <typename Append>
 void ForEachPiece(const BlockPass& blocks, const Block& block, uint32_t skip,
                   Append append) {
-  if (block.span_count <= skip) return;
+  if (block.count <= skip) return;
   const Span* span = blocks.spans().begin() + block.first_span + skip;
   const Span* const end =
-      blocks.spans().begin() + block.first_span + block.span_count;
+      blocks.spans().begin() + block.first_span + block.count;
   const char* const source = blocks.source();
+  static constexpr char kSpaces[] = "                   ";
   for (; span != end; ++span) {
     if (span->begin <= span->end) {
       append(TextBetween(source + span->begin, source + span->end));
     } else {
-      append(std::string_view("   ", span->begin - span->end));
+      append(std::string_view(kSpaces, span->begin - span->end));
     }
   }
   // The last line of the source may lack its newline.
   if (span[-1].end == blocks.source_size() &&
       source[blocks.source_size() - 1] != '\n') {
-    append(std::string_view("\n"));
+    static constexpr char kNewline[] = "\n                ";
+    append(std::string_view(kNewline, 1));
   }
 }
 
@@ -3148,7 +3212,8 @@ class TapeRenderer {
   explicit TapeRenderer(BlockPass* blocks)
       : blocks_(*blocks),
         inlines_(&blocks->references()),
-        html_(size_t{blocks->source_size()} + blocks->source_size() / 4) {}
+        html_(size_t{blocks->source_size()} + blocks->source_size() / 8 +
+              size_t{8} * blocks->blocks().size()) {}
 
   std::pmr::string Render() {
     for (const Block& block : blocks_.blocks()) RenderBlock(block);
@@ -3219,8 +3284,16 @@ class TapeRenderer {
   }
 
   void RenderCode(const Block& block, uint32_t skip) {
-    ForEachPiece(blocks_, block, skip,
-                 [this](std::string_view text) { html_.AppendEscaped(text); });
+    const Span last = blocks_.spans()[block.first_span + block.count - 1];
+    if (blocks_.source_size() - last.end >= kPadding) {
+      ForEachPiece(blocks_, block, skip, [this](std::string_view text) {
+        html_.AppendEscaped<false, true>(text);
+      });
+    } else {
+      ForEachPiece(blocks_, block, skip, [this](std::string_view text) {
+        html_.AppendEscaped(text);
+      });
+    }
     html_.Put("</code></pre>\n");
   }
 
@@ -3228,6 +3301,7 @@ class TapeRenderer {
     const std::string_view content = InlineText(block);
     if (content.empty()) return;
     const char* const text = content.data();
+    inlines_.Clear();
     inlines_.Run(text, static_cast<uint32_t>(content.size()));
 
     // Between two marks there is plain text, which is usually short. Copy a
@@ -3359,13 +3433,13 @@ class TapeRenderer {
   // needs. The source is used in place if the text is in one piece.
   std::string_view InlineText(const Block& block) {
     const Span span = blocks_.spans()[block.first_span];
-    if (block.span_count == 1 && span.begin > 0 &&
+    if (block.count == 1 && span.begin > 0 &&
         blocks_.source_size() - span.end >= kPadding) {
       return SpanText(block.first_span);
     }
     gathered_.Clear();
     gathered_.Push(' ');
-    for (uint32_t i = 0; i < block.span_count; ++i) {
+    for (uint32_t i = 0; i < block.count; ++i) {
       AppendText(SpanText(block.first_span + i), &gathered_);
     }
     const uint32_t size = gathered_.size() - 1;
@@ -3385,43 +3459,107 @@ class TapeRenderer {
 // Document Construction
 // =============================================================================
 
-// Turns the text of one block after another into inline nodes.
+// Makes the inline nodes of paragraphs and headings. Goes over all texts to
+// mark them, over all marks to count the nodes, and only then builds anything.
+// That way the nodes can be allocated once and are never moved.
 class InlineBuilder {
  public:
-  // New nodes are added to `nodes`.
-  InlineBuilder(ReferenceTable* references, std::pmr::vector<InlineNode>* nodes)
-      : references_(*references), pass_(references), nodes_(*nodes) {}
+  // Adds nodes to `nodes`. They refer to the text that they are made from, or
+  // to `kept` instead if it is not null. In that case there must only be one
+  // text, and `kept` is a copy of it that lives longer.
+  InlineBuilder(ReferenceTable* references, std::pmr::vector<InlineNode>* nodes,
+                const char* kept = nullptr)
+      : references_(*references),
+        pass_(references),
+        nodes_(*nodes),
+        kept_(kept) {}
 
-  // Parses `size` bytes at `text`; see InlinePass::Run(). Returns the ids of
-  // the outermost nodes. The nodes refer to `kept`, which is a copy of the text
-  // that has to outlive them, or the text itself. If the copy is `writable`,
-  // numeric character references in it are replaced by what they stand for.
+  // Adds a text of `size` bytes and at most `line_count` lines. See
+  // InlinePass::Run() for what else it needs. Unless there is a copy, numeric
+  // character references in the text are replaced by what they stand for.
   // Otherwise, they are not resolved.
-  std::pmr::vector<InlineNodeId> Build(const char* text, uint32_t size,
-                                       const char* kept, char* writable) {
-    text_ = text;
-    kept_ = kept;
-    writable_ = writable;
+  void AddText(char* text, uint32_t size, uint32_t line_count) {
+    texts_.Push({text, size, line_count, 0});
+  }
+
+  // Finds the marks of all texts. Returns about how many nodes they need: often
+  // the exact number, hardly ever less.
+  size_t MarkTexts() {
+    size_t count = 0;
+    for (InlineText& text : texts_) {
+      text.first_mark = pass_.marks().size();
+      if (text.size == 0) continue;
+      pass_.Run(text.data, text.size);
+      // One node for the text of each line, and one for each line break.
+      count += size_t{2} * text.line_count - 1;
+    }
+    for (const Mark& mark : pass_.marks()) {
+      count += kNodeCounts[static_cast<size_t>(mark.kind)]
+                          [mark.end - mark.begin == 1 ? 1 : 0];
+    }
+    return count;
+  }
+
+  // Makes the nodes for the next text, beginning with the one that was added
+  // first. Returns the ids of the outermost nodes.
+  std::pmr::vector<InlineNodeId> BuildNext() {
+    const InlineText& text = texts_[next_text_++];
+    const Mark* mark = pass_.marks().begin() + text.first_mark;
+    const Mark* const end =
+        next_text_ < texts_.size()
+            ? pass_.marks().begin() + texts_[next_text_].first_mark
+            : pass_.marks().end();
+    text_ = text.data;
+    has_line_breaks_ = text.line_count > 1;
     plain_begin_ = 0;
     ids_.Clear();
-    parents_.Clear();
-    if (size != 0) {
-      pass_.Run(text, size);
-      const Mark* const end = pass_.marks().end();
-      for (const Mark* mark = pass_.marks().begin(); mark != end; ++mark) {
-        mark = AddMark(mark);
-      }
-      EndText(size);
-    }
+    for (; mark != end; ++mark) mark = AddMark(mark);
+    EndText(text.size);
     return {ids_.begin(), ids_.end()};
   }
 
  private:
+  struct InlineText {
+    char* data;
+    uint32_t size;
+    uint32_t line_count;
+    uint32_t first_mark;  // Index into InlinePass::marks().
+  };
+
   // A node that is still missing its children.
   struct Parent {
     uint32_t first_child;  // Index into ids_.
     uint32_t link;         // Index into InlinePass::links().
   };
+
+  // How many nodes a mark needs, including one for the text before it. The
+  // second number is for marks of a single character. Line breaks are counted
+  // together with the lines.
+  static constexpr std::array<std::array<uint8_t, 2>, 32> kNodeCounts = [] {
+    std::array<std::array<uint8_t, 2>, 32> table{};
+    const auto set = [&table](MarkKind kind, uint8_t count, uint8_t single) {
+      table[static_cast<size_t>(kind)] = {count, single};
+    };
+    set(MarkKind::kBackslash, 1, 1);
+    set(MarkKind::kRawHtml, 2, 2);
+    // A single special character is just text here.
+    set(MarkKind::kQuote, 2, 0);
+    set(MarkKind::kAmpersand, 2, 0);
+    set(MarkKind::kLess, 2, 0);
+    set(MarkKind::kGreater, 2, 0);
+    set(MarkKind::kEmphasisOpen, 1, 1);
+    set(MarkKind::kEmphasisClose, 2, 2);
+    set(MarkKind::kStrongOpen, 1, 1);
+    set(MarkKind::kStrongClose, 2, 2);
+    set(MarkKind::kLinkOpen, 1, 1);
+    set(MarkKind::kLinkClose, 2, 2);
+    set(MarkKind::kImageOpen, 2, 2);
+    set(MarkKind::kCode, 2, 2);
+    set(MarkKind::kEntity, 2, 2);
+    set(MarkKind::kUrlAutolink, 3, 3);
+    set(MarkKind::kEmailAutolink, 3, 3);
+    return table;
+  }();
 
   // Adds the nodes for a mark, and for the text before it. Returns the last
   // mark that this includes.
@@ -3503,27 +3641,30 @@ class InlineBuilder {
 
   // Adds nodes for the plain text from `plain_begin_` to `end`.
   void EndText(uint32_t end) {
-    while (plain_begin_ < end) {
-      const char* const newline = static_cast<const char*>(
-          std::memchr(text_ + plain_begin_, '\n', end - plain_begin_));
-      const uint32_t line_end =
-          newline != nullptr ? static_cast<uint32_t>(newline - text_) : end;
-      if (line_end > plain_begin_) Add<Text>(Kept(plain_begin_, line_end));
-      if (newline == nullptr) return;
-      Add<SoftBreak>();
-      plain_begin_ = line_end + 1;
+    if (has_line_breaks_) {
+      while (plain_begin_ < end) {
+        const void* const newline =
+            std::memchr(text_ + plain_begin_, '\n', end - plain_begin_);
+        if (newline == nullptr) break;
+        const uint32_t line_end =
+            static_cast<uint32_t>(static_cast<const char*>(newline) - text_);
+        if (line_end > plain_begin_) Add<Text>(Kept(plain_begin_, line_end));
+        Add<SoftBreak>();
+        plain_begin_ = line_end + 1;
+      }
     }
+    if (plain_begin_ < end) Add<Text>(Kept(plain_begin_, end));
   }
 
   void AddEntity(uint32_t begin, Entity entity) {
     if ((entity.value & Entity::kNumeric) == 0) {
       Add<Text>(EntityText(static_cast<int>(entity.value)));
-    } else if (writable_ != nullptr) {
+    } else if (kept_ == nullptr) {
       // The shortest numeric reference is as long as the longest character.
       char buffer[4];
       const std::string_view character = DecodeEntity(entity.value, buffer);
-      std::memcpy(writable_ + begin, character.data(), character.size());
-      Add<Text>(std::string_view(writable_ + begin, character.size()));
+      std::memcpy(text_ + begin, character.data(), character.size());
+      Add<Text>(std::string_view(text_ + begin, character.size()));
     } else {
       Add<Text>(Kept(begin, begin + entity.length));
     }
@@ -3595,18 +3736,23 @@ class InlineBuilder {
     return ViewOf(scratch_);
   }
 
+  // Returns a part of the text for a node to refer to.
   std::string_view Kept(uint32_t begin, uint32_t end) const {
-    return TextBetween(kept_ + begin, kept_ + end);
+    const char* const text = kept_ != nullptr ? kept_ : text_;
+    return TextBetween(text + begin, text + end);
   }
 
   ReferenceTable& references_;
   InlinePass pass_;
   std::pmr::vector<InlineNode>& nodes_;
+  const char* const kept_;
+  FlatArray<InlineText, 32> texts_;
+  uint32_t next_text_ = 0;
 
-  const char* text_ = nullptr;
-  const char* kept_ = nullptr;
-  char* writable_ = nullptr;
-  uint32_t plain_begin_ = 0;         // Start of the text that has no node yet.
+  // The text that nodes are being made for.
+  char* text_ = nullptr;
+  bool has_line_breaks_ = false;
+  uint32_t plain_begin_ = 0;         // Start of what has no node yet.
   FlatArray<InlineNodeId, 64> ids_;  // Nodes that have no parent yet.
   FlatArray<Parent, 16> parents_;    // Innermost last.
   TextBuffer scratch_;
@@ -3622,6 +3768,7 @@ class DocumentBuilder {
     KeepText();
     KeepReferences();
     ReserveBlocks();
+    doc_.inline_nodes.reserve(inlines_.MarkTexts());
     for (const Block& block : blocks_.blocks()) AddBlock(block);
     return std::move(doc_);
   }
@@ -3638,26 +3785,36 @@ class DocumentBuilder {
            block.kind == BlockKind::kHeading;
   }
 
-  // Copies the source, because the document must not depend on it. Behind that
-  // there is room for the text of blocks that are in several pieces.
+  // Copies the source, because the document must not depend on it. Text that is
+  // in several pieces is put together behind the copy.
   void KeepText() {
-    const uint32_t source_size = blocks_.source_size();
-    size_t size = 1 + size_t{source_size} + kPadding;
+    size_t size = 1 + size_t{blocks_.source_size()} + kPadding;
     for (const Block& block : blocks_.blocks()) {
-      if (block.span_count < 2 || !HasInlines(block)) continue;
-      for (uint32_t i = 0; i < block.span_count; ++i) {
+      if (block.count < 2 || !HasInlines(block)) continue;
+      for (uint32_t i = 0; i < block.count; ++i) {
         size += SpanText(block.first_span + i).size();
       }
     }
-    std::shared_ptr<char[]> text(new char[size]);
-    text[0] = ' ';
-    std::memset(text.get() + size - kPadding, ' ', kPadding);
-    source_ = text.get() + 1;
-    if (source_size != 0) {
-      std::memcpy(source_, blocks_.source(), source_size);
+    const auto text = std::make_shared<std::pmr::string>();
+    text->reserve(size);  // From here on the text does not move.
+    text->push_back(' ');
+    text->append(blocks_.source(), blocks_.source_size());
+    for (const Block& block : blocks_.blocks()) {
+      if (!HasInlines(block)) continue;
+      size_t begin = 1 + size_t{blocks_.spans()[block.first_span].begin};
+      size_t end = begin + SpanText(block.first_span).size();
+      if (block.count > 1) {
+        begin = text->size();
+        for (uint32_t i = 0; i < block.count; ++i) {
+          text->append(SpanText(block.first_span + i));
+        }
+        end = text->size();
+      }
+      inlines_.AddText(text->data() + begin, static_cast<uint32_t>(end - begin),
+                       block.number);
     }
-    free_text_ = source_ + source_size;
-    doc_.text = std::move(text);
+    text->append(kPadding, ' ');
+    doc_.text = text;
   }
 
   void KeepReferences() {
@@ -3694,12 +3851,12 @@ class DocumentBuilder {
   void AddBlock(const Block& block) {
     switch (block.kind) {
       case BlockKind::kParagraph:
-        Add<Paragraph>().children = Inlines(block);
+        Add<Paragraph>().children = inlines_.BuildNext();
         break;
       case BlockKind::kHeading: {
         Heading& heading = Add<Heading>();
         heading.level = block.level;
-        heading.children = Inlines(block);
+        heading.children = inlines_.BuildNext();
         break;
       }
       case BlockKind::kThematicBreak:
@@ -3734,6 +3891,7 @@ class DocumentBuilder {
       }
       case BlockKind::kListOpen: {
         List& list = Add<List>();
+        list.items.reserve(block.count);
         list.is_ordered = IsOrdered(block);
         list.is_tight = block.tight;
         if (list.is_ordered) {
@@ -3781,23 +3939,6 @@ class DocumentBuilder {
     return children;
   }
 
-  std::pmr::vector<InlineNodeId> Inlines(const Block& block) {
-    char* text = source_ + blocks_.spans()[block.first_span].begin;
-    uint32_t size = 0;
-    if (block.span_count == 1) {
-      size = static_cast<uint32_t>(SpanText(block.first_span).size());
-    } else {
-      text = free_text_;
-      for (uint32_t i = 0; i < block.span_count; ++i) {
-        const std::string_view piece = SpanText(block.first_span + i);
-        std::memcpy(free_text_, piece.data(), piece.size());
-        free_text_ += piece.size();
-      }
-      size = static_cast<uint32_t>(free_text_ - text);
-    }
-    return inlines_.Build(text, size, text, text);
-  }
-
   void AppendPieces(const Block& block, uint32_t skip, std::pmr::string* out) {
     size_t size = 0;
     ForEachPiece(blocks_, block, skip,
@@ -3815,8 +3956,6 @@ class DocumentBuilder {
   BlockPass& blocks_;
   Document doc_;
   InlineBuilder inlines_;
-  char* source_ = nullptr;          // The copy of the source.
-  char* free_text_ = nullptr;       // The free space behind it.
   BlockNode* added_ = nullptr;      // The node that Add() returned last.
   FlatArray<BlockNodeId, 64> ids_;  // Nodes that have no parent yet.
   FlatArray<Parent, 32> parents_;   // Open containers, innermost last.
@@ -4986,14 +5125,18 @@ class InlineParser {
     padded.push_back(' ');
     padded.append(text);
     padded.append(detail::kPadding, ' ');
-    char* copy = padded.data() + 1;
-    const uint32_t size = static_cast<uint32_t>(text.size());
-    detail::InlineBuilder builder(&references_, inline_pool_);
-    if (string_storage_ == nullptr) {
-      return builder.Build(copy, size, text.data(), nullptr);
+    std::pmr::string* copy = &padded;
+    if (string_storage_ != nullptr) {
+      copy = &string_storage_->emplace_back(std::move(padded));
     }
-    copy = string_storage_->emplace_back(std::move(padded)).data() + 1;
-    return builder.Build(copy, size, copy, copy);
+    detail::InlineBuilder builder(
+        &references_, inline_pool_,
+        string_storage_ != nullptr ? nullptr : text.data());
+    const auto line_breaks = std::count(text.begin(), text.end(), '\n');
+    builder.AddText(copy->data() + 1, static_cast<uint32_t>(text.size()),
+                    static_cast<uint32_t>(line_breaks) + 1);
+    builder.MarkTexts();
+    return builder.BuildNext();
   }
 
  private:
@@ -5005,10 +5148,12 @@ class InlineParser {
 class HtmlRenderer {
  public:
   std::pmr::string Render(const Document& doc) {
-    const size_t blocks = doc.children.size() + doc.block_nodes.size();
-    detail::HtmlWriter html(64 * blocks + 32 * doc.inline_nodes.size());
+    const size_t text_size = doc.text != nullptr ? doc.text->size() : 0;
+    const size_t node_count =
+        doc.children.size() + doc.block_nodes.size() + doc.inline_nodes.size();
+    detail::HtmlWriter html(text_size + 8 * node_count);
     detail::HtmlVisitor visitor(&html);
-    detail::DocumentWalker(doc, &visitor).Walk();
+    detail::DocumentWalker<detail::HtmlVisitor>(doc, &visitor).Walk();
     return html.Finish();
   }
 };
@@ -5041,7 +5186,7 @@ inline std::pmr::string DebugAst(const Document& doc, int indent = 0) {
   std::pmr::string result;
   detail::DebugVisitor visitor(indent, &result);
   visitor.Enter(doc);
-  detail::DocumentWalker(doc, &visitor).Walk();
+  detail::DocumentWalker<detail::DebugVisitor>(doc, &visitor).Walk();
   return result;
 }
 
