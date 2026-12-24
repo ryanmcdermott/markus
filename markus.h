@@ -10,6 +10,9 @@
 //   std::pmr::string RenderHtml(const Document& doc);
 //   std::pmr::string DebugAst(const Document& doc, int indent = 0);
 //
+// The input should be UTF-8, and it must be smaller than 4 GB: longer input
+// aborts the program.
+//
 // Design
 // ------
 // The implementation is data oriented. Text is never moved into nodes; each
@@ -586,7 +589,10 @@ inline constexpr std::array<uint16_t, 256> kCharClasses = [] {
   add(".!#$%&'*+/=?^_`{|}~-", kEmail);
   add("-_.~/:?#@!$&'()*+,;=%", kUrlSafe);
   add("-_.~/:?#@!$'()*+,;=%", kPlainUrl);
-  add(" \t\n\v\f()\\", kDestination);
+  add(" ()\\\x7F", kDestination);
+  for (size_t control = 0; control < ' '; ++control) {
+    table[control] |= kDestination;
+  }
   add(" \t>#`~<=-*_+", kBlockStart);
   return table;
 }();
@@ -877,16 +883,17 @@ inline bool IsPlainUrl(std::string_view url) {
 }
 
 // Appends a link destination like AppendUnescaped(), and percent-encodes the
-// characters that are not allowed in URLs.
-inline void AppendUrl(std::string_view url, TextBuffer* out,
-                      bool is_autolink = false) {
+// characters that are not allowed in URLs. Returns its size before encoding.
+inline uint32_t AppendUrl(std::string_view url, TextBuffer* out,
+                          bool is_autolink = false) {
   const uint32_t start = out->size();
   AppendUnescaped(url, out, is_autolink);
+  const uint32_t size = out->size() - start;
   uint32_t unsafe = 0;
   for (uint32_t i = start; i < out->size(); ++i) {
     unsafe += Is((*out)[i], kUrlSafe) ? 0u : 1u;
   }
-  if (unsafe == 0) return;
+  if (unsafe == 0) return size;
   // Expand in place, from the back.
   uint32_t from = out->size();
   out->Extend(unsafe * 2);
@@ -902,6 +909,7 @@ inline void AppendUrl(std::string_view url, TextBuffer* out,
       text[--to] = '%';
     }
   }
+  return size;
 }
 
 // =============================================================================
@@ -931,13 +939,16 @@ inline std::string_view TextBetween(const char* begin, const char* end) {
   return {begin, static_cast<size_t>(end - begin)};
 }
 
-// A link label has at most 999 characters.
-inline bool IsLabelTooLong(std::string_view label) {
-  if (label.size() <= 999) return false;
-  if (label.size() > 999 * 4) return true;
+// Whether a text without brackets is a link label. It must have at most 999
+// characters, and not only whitespace.
+inline bool IsLabel(std::string_view text) {
+  const char* const end = text.data() + text.size();
+  if (SkipWhitespace(text.data(), end) == end) return false;
+  if (text.size() <= 999) return true;
+  if (text.size() > 999 * 4) return false;
   size_t characters = 0;
-  for (char c : label) characters += (c & 0xC0) != 0x80 ? 1 : 0;
-  return characters > 999;
+  for (char c : text) characters += (c & 0xC0) != 0x80 ? 1 : 0;
+  return characters <= 999;
 }
 
 // Scans the text of a link label up to its closing bracket and returns the
@@ -978,7 +989,7 @@ inline const char* ScanDestination(const char* p, const char* end,
     } else if (*p == ')' && nesting > 0) {
       --nesting;
     } else {
-      break;  // Whitespace, or the end of an inline link.
+      break;  // A space, a control character, or the end of an inline link.
     }
   }
   // Only an inline link may have an empty destination: "[a]()".
@@ -1081,10 +1092,11 @@ class ReferenceTable {
     entry.label.begin = text_.size();
     AppendNormalizedLabel(label, &text_);
     entry.label.end = entry.destination.begin = text_.size();
-    AppendUrl(destination, &text_);
+    entry.cost = AppendUrl(destination, &text_);
     entry.destination.end = entry.title.begin = text_.size();
     AppendUnescaped(title, &text_);
     entry.title.end = text_.size();
+    entry.cost += entry.title.end - entry.title.begin;
     keys_.Push({Hash(View(entry.label)), entries_.size()});
     entries_.Push(entry);
   }
@@ -1117,10 +1129,9 @@ class ReferenceTable {
 
   // Finds the definition for a label, given its source text.
   uint32_t Find(std::string_view label) {
-    if (empty() || IsLabelTooLong(label)) return kNotFound;
+    if (empty() || !IsLabel(label)) return kNotFound;
     query_.Clear();
     AppendNormalizedLabel(label, &query_);
-    if (query_.empty()) return kNotFound;
     if (map_ != nullptr) return FindInMap();
     const uint32_t hash = Hash(ViewOf(query_));
     uint32_t low = index_[Bucket(hash)];
@@ -1147,6 +1158,7 @@ class ReferenceTable {
     Range label;
     Range destination;
     Range title;
+    uint32_t cost;  // What a reference takes from the budget.
   };
   struct Key {
     uint32_t hash;
@@ -1154,8 +1166,9 @@ class ReferenceTable {
   };
 
   // A short document that uses a long definition many times could produce
-  // output of quadratic size. Like cmark, stop resolving references once they
-  // have produced more text than the document has, or 100 KB.
+  // output of quadratic size. Like cmark, stop resolving references once their
+  // destinations and titles are larger than the document, or 100 KB. URLs count
+  // without percent-encoding.
   static constexpr uint32_t kMinBudget = 100000;
 
   // Collapses whitespace, strips it from both ends, and folds case.
@@ -1222,15 +1235,16 @@ class ReferenceTable {
     entry.destination.end = entry.title.begin = text_.size();
     AppendText(it->second.second, &text_);
     entry.title.end = text_.size();
+    entry.cost = 0;
     keys_.Push({0, entries_.size()});
     entries_.Push(entry);
     return keys_.size() - 1;
   }
 
   bool Spend(uint32_t i) {
-    const uint32_t size = Get(i).title.end - Get(i).destination.begin;
-    if (size > budget_) return false;
-    budget_ -= size;
+    const uint32_t cost = Get(i).cost;
+    if (cost > budget_) return false;
+    budget_ -= cost;
     return true;
   }
 
@@ -2058,10 +2072,7 @@ class BlockPass {
       return 0;
     }
     const std::string_view label = TextBetween(begin + 1, label_end);
-    if (SkipWhitespace(begin + 1, label_end) == label_end ||
-        IsLabelTooLong(label)) {
-      return 0;
-    }
+    if (!IsLabel(label)) return 0;
     std::string_view destination;
     const char* const destination_end =
         ScanDestination(SkipToNextToken(label_end + 2, end), end, &destination);
@@ -2159,9 +2170,11 @@ class BlockPass {
     if (p == line_end || Is(*p, kWhitespace) || *p == '>' ||
         (*p == '/' && p + 1 < line_end && p[1] == '>')) {
       const std::string_view tag = TextBetween(name, p);
-      const bool has_slash = p < line_end && *p == '/';
-      if (!closing && !has_slash && IsRawTextTag(tag)) return 1;
       if (IsBlockTag(tag)) return 6;
+      if (!closing && IsRawTextTag(tag)) {
+        // "<pre/>" does not begin a block, unlike other tags.
+        return p < line_end && *p == '/' ? 0 : 1;
+      }
     }
     // Any other tag, if it is complete and alone on its line.
     if (in_paragraph) return 0;
@@ -2289,6 +2302,10 @@ struct LinkTarget {
   Span title;
 };
 
+constexpr bool IsSpaceOrControl(char c) {
+  return static_cast<uint8_t>(c) <= ' ' || c == '\x7F';
+}
+
 // Scans a URL autolink and its closing bracket. `p` is after the "<".
 inline const char* ScanUrlAutolink(const char* p, const char* end) {
   const char* const scheme = p;
@@ -2297,7 +2314,7 @@ inline const char* ScanUrlAutolink(const char* p, const char* end) {
   if (p == end || *p != ':' || p - scheme < 2 || p - scheme > 32) {
     return nullptr;
   }
-  for (++p; p < end && static_cast<uint8_t>(*p) > ' ' && *p != '<'; ++p) {
+  for (++p; p < end && *p != '<' && !IsSpaceOrControl(*p); ++p) {
     if (*p == '>') return p + 1;
   }
   return nullptr;
@@ -2816,7 +2833,7 @@ class InlinePass {
   }
 
   // Looks up the label after the closing bracket at `pos`, or the link text if
-  // there is none. Returns the end of the link, or 0.
+  // there is none or just "[]". Returns the end of the link, or 0.
   uint32_t ParseReference(const Bracket& opener, uint32_t pos,
                           LinkTarget* target) {
     const char* const end = End();
@@ -2825,11 +2842,12 @@ class InlinePass {
     bool has_label = false;
     if (p < end && *p == '[') {
       const char* const label_end = ScanLabel(p + 1, end);
-      if (label_end != nullptr) {
-        if (label_end != p + 1) {
-          label = TextBetween(p + 1, label_end);
-          has_label = true;
-        }
+      if (label_end == p + 1) {
+        p = label_end + 1;
+      } else if (label_end != nullptr &&
+                 IsLabel(TextBetween(p + 1, label_end))) {
+        label = TextBetween(p + 1, label_end);
+        has_label = true;
         p = label_end + 1;
       }
     }
@@ -3188,13 +3206,15 @@ inline void AppendListEnd(bool is_ordered, HtmlWriter* html) {
 // `info` is the info string of a fenced code block, without escapes.
 inline void AppendCodeBlockStart(std::string_view info, HtmlWriter* html) {
   html->StartLine();
-  size_t language = 0;
-  while (language < info.size() && !Is(info[language], kWhitespace)) ++language;
-  if (language == 0) {
+  // The first word is the language.
+  const std::string_view language =
+      info.substr(0, info.find_first_of(" \t\n\v\f\r"));
+  if (language.empty()) {
     html->Put("<pre><code>");
   } else {
-    html->Put("<pre><code class=\"language-");
-    html->AppendEscaped(info.substr(0, language));
+    html->Put("<pre><code class=\"");
+    if (!language.starts_with("language-")) html->Put("language-");
+    html->AppendEscaped(language);
     html->Put("\">");
   }
 }
