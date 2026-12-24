@@ -1,41 +1,81 @@
 #ifndef MARKUS_H_
 #define MARKUS_H_
 
+// markus: a CommonMark parser and HTML renderer in a single header.
+//
+// Public API (see the end of the file):
+//
+//   std::pmr::string MarkdownToHtml(std::string_view input);
+//   Document         Parse(std::string_view input);
+//   std::pmr::string RenderHtml(const Document& doc);
+//   std::pmr::string DebugAst(const Document& doc, int indent = 0);
+//
+// Design
+// ------
+// The implementation is data oriented. Text is never moved into nodes; each
+// stage makes one linear pass over a flat array and appends to another:
+//
+//   source text --LineIndex---> line ends
+//               --BlockPass---> block tape + source spans + link references
+//               --InlinePass--> mark tape (reused for every leaf block)
+//               --> HTML        (MarkdownToHtml: no AST is built)
+//               --> Document    (Parse)
+//
+// * Records are small, trivially copyable and refer to text by 32-bit offset.
+//   A block is 16 bytes, an inline mark is 16 bytes, a span of text 8 bytes.
+// * Nesting is encoded as matching open/close records in document order, so
+//   consumers iterate instead of chasing pointers, and nothing recurses:
+//   hostile nesting cannot overflow the stack.
+// * Plain text has no record at all. The mark tape only describes what differs
+//   from the source; everything between two marks is copied verbatim.
+// * Bytes are classified 16 or 64 at a time (SSE2, NEON, or portable code) and
+//   only the interesting ones reach the state machines.
+// * Arrays start out inside their owner and keep their capacity, so a small
+//   document only allocates its result.
+//
+// All functions are reentrant: there is no global mutable state. Results are
+// allocated from std::pmr::get_default_resource().
+
 #include <algorithm>
-#include <cctype>
+#include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <memory_resource>
-#include <optional>
-#include <regex>
-#include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
-// =============================================================================
-// Arena Allocator Setup
-// =============================================================================
+// Define MARKUS_NO_SIMD to use only portable code.
+#if !defined(MARKUS_NO_SIMD)
+#if defined(__SSE2__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define MARKUS_SSE2_ 1
+#include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define MARKUS_NEON_ 1
+#include <arm_neon.h>
+#endif
+#endif  // !defined(MARKUS_NO_SIMD)
 
-inline constexpr std::size_t kArenaSize = 128 * 1024 * 1024;  // 128 MiB
-
-// The backing buffer (static storage). One per program because it's inline.
-alignas(std::max_align_t) inline std::byte g_buffer[kArenaSize];
-
-// The arena spills to heap via upstream new_delete_resource().
-inline std::pmr::monotonic_buffer_resource g_arena{
-    g_buffer, kArenaSize, std::pmr::new_delete_resource()};
-
-// Set the arena as the default memory resource for all pmr containers
-inline const bool kArenaInitialized = []() {
-  std::pmr::set_default_resource(&g_arena);
-  return true;
-}();
+#if defined(__GNUC__) || defined(__clang__)
+#define MARKUS_ALWAYS_INLINE_ inline __attribute__((always_inline))
+#define MARKUS_NOINLINE_ __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define MARKUS_ALWAYS_INLINE_ __forceinline
+#define MARKUS_NOINLINE_ __declspec(noinline)
+#else
+#define MARKUS_ALWAYS_INLINE_ inline
+#define MARKUS_NOINLINE_
+#endif
 
 namespace markus {
 
@@ -275,13 +315,17 @@ struct Document {
   // Link reference definitions (label -> (destination, title))
   LinkRefMap link_references;
 
-  // Storage for decoded strings (entities, escapes) that inline nodes view into
+  // Storage for strings that inline nodes of hand-built documents view into.
   // Using deque to avoid reference invalidation on growth
   std::deque<std::pmr::string> string_storage;
 
   // Node pools for compact storage - nodes are referenced by ID (index)
   std::pmr::vector<InlineNode> inline_nodes;
   std::pmr::vector<BlockNode> block_nodes;
+
+  // Owns the text that the inline nodes made by Parse() view into. Copies of a
+  // document share it, so they stay valid independently of each other.
+  std::shared_ptr<const void> text;
 
   // Add a block to the pool and return its ID
   BlockNodeId AddBlock(BlockNode&& node) {
@@ -291,6020 +335,4681 @@ struct Document {
   }
 };
 
-// =============================================================================
-// Utility Functions
-// =============================================================================
-
 namespace detail {
 
 // =============================================================================
-// SIMD-Friendly Helper Functions
+// Byte Vectors
 // =============================================================================
 
-// Find first occurrence of any byte from a set in a chunk of data
-// Returns position relative to start, or len if not found
-// Designed for auto-vectorization by processing without early exits
-inline size_t FindFirstSpecialChar(const char* data, size_t len,
-                                   const uint8_t* special_table) {
-  size_t i = 0;
-  // Process 8 bytes at a time - compiler can vectorize this
-  for (; i + 8 <= len; i += 8) {
-    // Check 8 bytes - any special character found?
-    uint8_t found = 0;
-    found |= special_table[static_cast<unsigned char>(data[i])];
-    found |= special_table[static_cast<unsigned char>(data[i + 1])];
-    found |= special_table[static_cast<unsigned char>(data[i + 2])];
-    found |= special_table[static_cast<unsigned char>(data[i + 3])];
-    found |= special_table[static_cast<unsigned char>(data[i + 4])];
-    found |= special_table[static_cast<unsigned char>(data[i + 5])];
-    found |= special_table[static_cast<unsigned char>(data[i + 6])];
-    found |= special_table[static_cast<unsigned char>(data[i + 7])];
-    if (found) {
-      // Found something in this chunk, find exact position
-      for (size_t j = i; j < i + 8; ++j) {
-        if (special_table[static_cast<unsigned char>(data[j])]) {
-          return j;
-        }
-      }
-    }
-  }
-  // Handle remaining bytes
-  for (; i < len; ++i) {
-    if (special_table[static_cast<unsigned char>(data[i])]) {
-      return i;
-    }
-  }
-  return len;
-}
-
-// Find first byte where safe_table[byte] == 0 (i.e., needs encoding)
-// Used for URL encoding where table has 1 for safe, 0 for unsafe
-inline size_t FindFirstUnsafeChar(const char* data, size_t len,
-                                  const uint8_t* safe_table) {
-  size_t i = 0;
-  // Process 8 bytes at a time
-  for (; i + 8 <= len; i += 8) {
-    // Check 8 bytes - all safe?
-    uint8_t all_safe = 1;
-    all_safe &= safe_table[static_cast<unsigned char>(data[i])];
-    all_safe &= safe_table[static_cast<unsigned char>(data[i + 1])];
-    all_safe &= safe_table[static_cast<unsigned char>(data[i + 2])];
-    all_safe &= safe_table[static_cast<unsigned char>(data[i + 3])];
-    all_safe &= safe_table[static_cast<unsigned char>(data[i + 4])];
-    all_safe &= safe_table[static_cast<unsigned char>(data[i + 5])];
-    all_safe &= safe_table[static_cast<unsigned char>(data[i + 6])];
-    all_safe &= safe_table[static_cast<unsigned char>(data[i + 7])];
-    if (!all_safe) {
-      // Found something unsafe, find exact position
-      for (size_t j = i; j < i + 8; ++j) {
-        if (!safe_table[static_cast<unsigned char>(data[j])]) {
-          return j;
-        }
-      }
-    }
-  }
-  // Handle remaining bytes
-  for (; i < len; ++i) {
-    if (!safe_table[static_cast<unsigned char>(data[i])]) {
-      return i;
-    }
-  }
-  return len;
-}
-
-// Check if a span contains only blank characters (space, tab, \r, \n)
-// SIMD-friendly: processes 8 bytes at a time
-inline bool IsSpanBlank(const char* data, size_t len) {
-  size_t i = 0;
-  // Process 8 bytes at a time
-  for (; i + 8 <= len; i += 8) {
-    // For each byte, check if it's NOT a blank character
-    // Blank chars: space(0x20), tab(0x09), \n(0x0A), \r(0x0D)
-    bool all_blank = true;
-    for (size_t j = 0; j < 8; ++j) {
-      unsigned char c = static_cast<unsigned char>(data[i + j]);
-      bool is_blank = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
-      all_blank = all_blank && is_blank;
-    }
-    if (!all_blank) return false;
-  }
-  // Handle remaining bytes
-  for (; i < len; ++i) {
-    unsigned char c = static_cast<unsigned char>(data[i]);
-    if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Count occurrences and check for special bytes in a span
-// Returns: pair<line_count, has_special>
-// Looks for \n, \r (line endings) and \0 (null)
-// SIMD-friendly: accumulates without branching in inner loop
-inline std::pair<size_t, bool> ScanForLinesAndNulls(const char* data,
-                                                    size_t len) {
-  size_t line_count = 0;
-  bool has_nulls = false;
-  size_t i = 0;
-
-  // Process 8 bytes at a time, accumulating counts
-  for (; i + 8 <= len; i += 8) {
-    // Check each byte for line endings and nulls
-    for (size_t j = 0; j < 8; ++j) {
-      char c = data[i + j];
-      if (c == '\n') {
-        ++line_count;
-      } else if (c == '\r') {
-        ++line_count;
-        // Check for \r\n (but be careful at chunk boundary)
-        if (j + 1 < 8 && data[i + j + 1] == '\n') {
-          ++j;  // Skip the \n
-        } else if (i + j + 1 < len && data[i + j + 1] == '\n') {
-          // Will be handled in next iteration or remainder
-        }
-      } else if (c == '\0') {
-        has_nulls = true;
-      }
-    }
-  }
-
-  // Handle remaining bytes
-  for (; i < len; ++i) {
-    char c = data[i];
-    if (c == '\n') {
-      ++line_count;
-    } else if (c == '\r') {
-      ++line_count;
-      if (i + 1 < len && data[i + 1] == '\n') {
-        ++i;  // Skip the \n in \r\n
-      }
-    } else if (c == '\0') {
-      has_nulls = true;
-    }
-  }
-
-  return {line_count, has_nulls};
-}
-
-// Find next line ending (\n or \r) starting from pos
-// Returns position of line ending, or len if not found
-inline size_t FindNextLineEnding(const char* data, size_t len, size_t start) {
-  size_t i = start;
-  // Process 8 bytes at a time
-  for (; i + 8 <= len; i += 8) {
-    // Check 8 bytes for line endings
-    bool found = false;
-    for (size_t j = 0; j < 8; ++j) {
-      char c = data[i + j];
-      if (c == '\n' || c == '\r') {
-        found = true;
-        break;
-      }
-    }
-    if (found) {
-      // Find exact position
-      for (size_t j = i; j < i + 8 && j < len; ++j) {
-        if (data[j] == '\n' || data[j] == '\r') {
-          return j;
-        }
-      }
-    }
-  }
-  // Handle remaining bytes
-  for (; i < len; ++i) {
-    if (data[i] == '\n' || data[i] == '\r') {
-      return i;
-    }
-  }
-  return len;
-}
-
-// Check if a character is ASCII punctuation
-// Uses a 256-byte lookup table for O(1) performance
-inline bool IsAsciiPunctuation(char c) {
-  // Lookup table: 1 if ASCII punctuation, 0 otherwise
-  // ASCII punctuation: 0x21-0x2F, 0x3A-0x40, 0x5B-0x60, 0x7B-0x7E
-  static constexpr uint8_t kPunctuationTable[256] = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0x00-0x0F
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0x10-0x1F
-      0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  // 0x20-0x2F (! to /)
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1,  // 0x30-0x3F (: to ?)
-      1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0x40-0x4F (@)
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1,  // 0x50-0x5F ([ to _)
-      1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0x60-0x6F (`)
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0,  // 0x70-0x7F ({ to ~)
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0x80-0x8F
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0x90-0x9F
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0xA0-0xAF
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0xB0-0xBF
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0xC0-0xCF
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0xD0-0xDF
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0xE0-0xEF
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0xF0-0xFF
-  };
-  return kPunctuationTable[static_cast<unsigned char>(c)] != 0;
-}
-
-// Get the byte length of a UTF-8 character starting at the given byte
-inline size_t Utf8CharLen(unsigned char c) {
-  if ((c & 0x80) == 0) return 1;     // ASCII
-  if ((c & 0xE0) == 0xC0) return 2;  // 110xxxxx
-  if ((c & 0xF0) == 0xE0) return 3;  // 1110xxxx
-  if ((c & 0xF8) == 0xF0) return 4;  // 11110xxx
-  return 1;                          // Invalid, treat as single byte
-}
-
-// Decode UTF-8 code point at position, return code point and bytes consumed
-inline std::pair<uint32_t, size_t> DecodeUtf8At(std::string_view s,
-                                                size_t pos) {
-  if (pos >= s.size()) [[unlikely]]
-    return {0, 0};
-  unsigned char c = static_cast<unsigned char>(s[pos]);
-  if ((c & 0x80) == 0) {
-    return {c, 1};
-  }
-  if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-    uint32_t cp = (c & 0x1F) << 6;
-    cp |= (static_cast<unsigned char>(s[pos + 1]) & 0x3F);
-    return {cp, 2};
-  }
-  if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-    uint32_t cp = (c & 0x0F) << 12;
-    cp |= (static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6;
-    cp |= (static_cast<unsigned char>(s[pos + 2]) & 0x3F);
-    return {cp, 3};
-  }
-  if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-    uint32_t cp = (c & 0x07) << 18;
-    cp |= (static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12;
-    cp |= (static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6;
-    cp |= (static_cast<unsigned char>(s[pos + 3]) & 0x3F);
-    return {cp, 4};
-  }
-  return {c, 1};
-}
-
-// Check if a Unicode code point is in P (punctuation) or S (symbol) categories
-// This is used for CommonMark's definition of "Unicode punctuation character"
-inline bool IsUnicodePunctuation(uint32_t cp) {
-  // ASCII punctuation
-  if (cp < 0x80) {
-    return IsAsciiPunctuation(static_cast<char>(cp));
-  }
-  // Common Unicode punctuation and symbols (P and S categories)
-  // This covers the most common cases; a full implementation would need
-  // complete Unicode category tables
-
-  // General Punctuation (U+2000-U+206F)
-  if (cp >= 0x2000 && cp <= 0x206F) return true;
-  // Supplemental Punctuation (U+2E00-U+2E7F)
-  if (cp >= 0x2E00 && cp <= 0x2E7F) return true;
-  // CJK Symbols and Punctuation (U+3000-U+303F)
-  if (cp >= 0x3000 && cp <= 0x303F) return true;
-  // Currency Symbols (U+20A0-U+20CF) - Sc category
-  if (cp >= 0x20A0 && cp <= 0x20CF) return true;
-  // Latin-1 punctuation and symbols
-  if (cp >= 0x00A0 && cp <= 0x00BF) return true;  // Includes £ (00A3), ¥, etc.
-  // Modifier symbols, letterlike symbols
-  if (cp >= 0x02B0 && cp <= 0x02FF) return true;
-  // Misc symbols (U+2600-U+26FF)
-  if (cp >= 0x2600 && cp <= 0x26FF) return true;
-  // Dingbats (U+2700-U+27BF)
-  if (cp >= 0x2700 && cp <= 0x27BF) return true;
-  // Math operators (U+2200-U+22FF)
-  if (cp >= 0x2200 && cp <= 0x22FF) return true;
-  // Arrows (U+2190-U+21FF)
-  if (cp >= 0x2190 && cp <= 0x21FF) return true;
-  // Box drawing (U+2500-U+257F)
-  if (cp >= 0x2500 && cp <= 0x257F) return true;
-  // Geometric shapes (U+25A0-U+25FF)
-  if (cp >= 0x25A0 && cp <= 0x25FF) return true;
-  // Misc Technical (U+2300-U+23FF)
-  if (cp >= 0x2300 && cp <= 0x23FF) return true;
-  // Halfwidth/Fullwidth punctuation (U+FF00-U+FFEF)
-  if (cp >= 0xFF00 && cp <= 0xFFEF) return true;
-  // Small form variants (U+FE50-U+FE6F)
-  if (cp >= 0xFE50 && cp <= 0xFE6F) return true;
-  // CJK compatibility (U+FE30-U+FE4F)
-  if (cp >= 0xFE30 && cp <= 0xFE4F) return true;
-  // Adlam Numbers (U+1E2FF is in this area - 𞋿)
-  if (cp >= 0x1E2C0 && cp <= 0x1E2FF) return true;
-  // Emoticons, emoji, etc. (various planes) - treat as symbols
-  if (cp >= 0x1F300 && cp <= 0x1F9FF) return true;
-
-  return false;
-}
-
-// Check if code point is Unicode whitespace (Zs category + ASCII whitespace)
-inline bool IsUnicodeWhitespaceCodepoint(uint32_t cp) {
-  // ASCII whitespace
-  if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f') {
-    return true;
-  }
-  // Unicode Zs (space separator) category
-  if (cp == 0x00A0) return true;                  // NO-BREAK SPACE
-  if (cp == 0x1680) return true;                  // OGHAM SPACE MARK
-  if (cp >= 0x2000 && cp <= 0x200A) return true;  // Various spaces
-  if (cp == 0x202F) return true;                  // NARROW NO-BREAK SPACE
-  if (cp == 0x205F) return true;                  // MEDIUM MATHEMATICAL SPACE
-  if (cp == 0x3000) return true;                  // IDEOGRAPHIC SPACE
-  return false;
-}
-
-// Check if a character is Unicode whitespace (simplified)
-// Uses lookup table for O(1) performance
-inline bool IsUnicodeWhitespace(char c) {
-  // Lookup table for ASCII whitespace: space(0x20), tab(0x09), newline(0x0A),
-  // carriage return(0x0D), form feed(0x0C)
-  static constexpr uint8_t kWhitespaceTable[256] = {
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      1,
-      1,
-      0,
-      1,
-      1,
-      0,
-      0,  // 0x00-0x0F:
-          // tab,lf,ff,cr
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x10-0x1F
-      1,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x20-0x2F: space
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x30-0x3F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x40-0x7F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x80-0xFF
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-  };
-  return kWhitespaceTable[static_cast<unsigned char>(c)] != 0;
-}
-
-// Check for Unicode whitespace at position in a string (handles multi-byte
-// UTF-8) Returns number of bytes to skip if whitespace, 0 otherwise
-inline size_t IsUnicodeWhitespaceAt(std::string_view s, size_t pos) {
-  if (pos >= s.size()) return 0;
-  unsigned char c = static_cast<unsigned char>(s[pos]);
-  // Fast path for ASCII whitespace using existing lookup
-  if (IsUnicodeWhitespace(static_cast<char>(c))) {
-    return 1;
-  }
-  // UTF-8 NO-BREAK SPACE: 0xC2 0xA0
-  if (c == 0xC2 && pos + 1 < s.size() &&
-      static_cast<unsigned char>(s[pos + 1]) == 0xA0) {
-    return 2;
-  }
-  return 0;
-}
-
-// Convert a Unicode code point to UTF-8
-// Uses fixed buffer to avoid multiple string reallocations
-inline std::pmr::string CodePointToUtf8(uint32_t cp) {
-  char buf[4];
-  size_t len;
-
-  if (cp == 0 || cp >= 0x110000) [[unlikely]] {
-    // Null or invalid code point - use replacement character U+FFFD
-    return "\xEF\xBF\xBD";
-  } else if (cp < 0x80) {
-    buf[0] = static_cast<char>(cp);
-    len = 1;
-  } else if (cp < 0x800) {
-    buf[0] = static_cast<char>(0xC0 | (cp >> 6));
-    buf[1] = static_cast<char>(0x80 | (cp & 0x3F));
-    len = 2;
-  } else if (cp < 0x10000) {
-    buf[0] = static_cast<char>(0xE0 | (cp >> 12));
-    buf[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-    buf[2] = static_cast<char>(0x80 | (cp & 0x3F));
-    len = 3;
-  } else {
-    buf[0] = static_cast<char>(0xF0 | (cp >> 18));
-    buf[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-    buf[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-    buf[3] = static_cast<char>(0x80 | (cp & 0x3F));
-    len = 4;
-  }
-  return std::pmr::string(buf, len);
-}
-
-// Simple Unicode case-folding for a code point
-// Returns the lowercase equivalent (or the same code point if no folding)
-inline uint32_t UnicodeCaseFold(uint32_t cp) {
-  // ASCII uppercase -> lowercase
-  if (cp >= 'A' && cp <= 'Z') {
-    return cp + 32;
-  }
-  // Latin-1 Supplement uppercase (U+00C0-U+00DE, except U+00D7 multiplication
-  // sign)
-  if (cp >= 0x00C0 && cp <= 0x00D6) {
-    return cp + 32;  // À-Ö -> à-ö
-  }
-  if (cp >= 0x00D8 && cp <= 0x00DE) {
-    return cp + 32;  // Ø-Þ -> ø-þ
-  }
-  // Latin Extended-A (pairs mostly 32 apart)
-  if (cp >= 0x0100 && cp <= 0x012F) {
-    if ((cp & 1) == 0) return cp + 1;  // Even code points are uppercase
-  }
-  if (cp >= 0x0132 && cp <= 0x0137) {
-    if ((cp & 1) == 0) return cp + 1;
-  }
-  if (cp >= 0x0139 && cp <= 0x0148) {
-    if ((cp & 1) == 1) return cp + 1;  // Odd code points are uppercase here
-  }
-  if (cp >= 0x014A && cp <= 0x0177) {
-    if ((cp & 1) == 0) return cp + 1;
-  }
-  if (cp == 0x0178) return 0x00FF;  // Ÿ -> ÿ
-  if (cp >= 0x0179 && cp <= 0x017E) {
-    if ((cp & 1) == 1) return cp + 1;
-  }
-  // Greek uppercase (U+0391-U+03A9) -> lowercase (U+03B1-U+03C9)
-  if (cp >= 0x0391 && cp <= 0x03A1) {
-    return cp + 32;  // Α-Ρ -> α-ρ
-  }
-  if (cp >= 0x03A3 && cp <= 0x03A9) {
-    return cp + 32;  // Σ-Ω -> σ-ω
-  }
-  // Cyrillic uppercase (U+0410-U+042F) -> lowercase (U+0430-U+044F)
-  if (cp >= 0x0410 && cp <= 0x042F) {
-    return cp + 32;
-  }
-  // More Cyrillic (U+0400-U+040F) -> (U+0450-U+045F)
-  if (cp >= 0x0400 && cp <= 0x040F) {
-    return cp + 80;
-  }
-  // German capital sharp S (ẞ U+1E9E) is handled specially in
-  // NormalizeLinkLabel because it folds to "ss" (two characters) in full case
-  // folding Latin Extended Additional
-  if (cp >= 0x1E00 && cp <= 0x1E95) {
-    if ((cp & 1) == 0) return cp + 1;
-  }
-  // Latin Extended-B (various)
-  if (cp >= 0x01A0 && cp <= 0x01A5) {
-    if ((cp & 1) == 0) return cp + 1;
-  }
-  if (cp >= 0x01DE && cp <= 0x01EF) {
-    if ((cp & 1) == 0) return cp + 1;
-  }
-  // Greek Extended
-  if (cp >= 0x1F08 && cp <= 0x1F0F) return cp - 8;
-  if (cp >= 0x1F18 && cp <= 0x1F1D) return cp - 8;
-  if (cp >= 0x1F28 && cp <= 0x1F2F) return cp - 8;
-  if (cp >= 0x1F38 && cp <= 0x1F3F) return cp - 8;
-  if (cp >= 0x1F48 && cp <= 0x1F4D) return cp - 8;
-  if (cp >= 0x1F68 && cp <= 0x1F6F) return cp - 8;
-
-  return cp;  // No case folding
-}
-
-// Normalize a link label (case-fold and collapse whitespace)
-// Uses Unicode-aware case folding for CommonMark compliance
-// Optimized with fast path for ASCII-only labels
-inline std::pmr::string NormalizeLinkLabel(std::string_view label) {
-  // Fast path: check if label is ASCII-only (common case)
-  bool all_ascii = true;
-  for (unsigned char c : label) {
-    if (c >= 0x80) {
-      all_ascii = false;
-      break;
-    }
-  }
-
-  std::pmr::string result;
-  result.reserve(label.size());
-
-  if (all_ascii) {
-    // Fast ASCII-only path: simple lowercase + whitespace collapse
-    bool in_whitespace = false;
-    bool first = true;
-    for (char c : label) {
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
-        if (!first && !in_whitespace) {
-          result += ' ';
-          in_whitespace = true;
-        }
-      } else {
-        // ASCII lowercase: 'A'-'Z' (0x41-0x5A) -> 'a'-'z' (0x61-0x7A)
-        if (c >= 'A' && c <= 'Z') {
-          result += static_cast<char>(c + 32);
-        } else {
-          result += c;
-        }
-        in_whitespace = false;
-        first = false;
-      }
-    }
-  } else {
-    // Slow path: full Unicode handling
-    bool in_whitespace = false;
-    bool first = true;
-    size_t i = 0;
-
-    while (i < label.size()) {
-      // Check for whitespace (including multi-byte Unicode whitespace)
-      size_t ws_len = IsUnicodeWhitespaceAt(label, i);
-      if (ws_len > 0) {
-        if (!first && !in_whitespace) {
-          result += ' ';
-          in_whitespace = true;
-        }
-        i += ws_len;
-        continue;
-      }
-
-      // Decode UTF-8 code point
-      auto [cp, len] = DecodeUtf8At(label, i);
-      if (len == 0) {
-        ++i;
-        continue;
-      }
-
-      // Apply case folding - special handling for characters that fold to
-      // multiple chars
-      if (cp == 0x1E9E) {
-        // German capital sharp S (ẞ) folds to "ss" in full case folding
-        result += "ss";
-      } else {
-        uint32_t folded = UnicodeCaseFold(cp);
-        // Encode back to UTF-8
-        result += CodePointToUtf8(folded);
-      }
-
-      in_whitespace = false;
-      first = false;
-      i += len;
-    }
-  }
-
-  // Trim trailing space
-  if (!result.empty() && result.back() == ' ') {
-    result.pop_back();
-  }
-
-  return result;
-}
-
-// HTML entity escaping - optimized with lookup table and batch copying
-inline std::pmr::string EscapeHtml(std::string_view text) {
-  // Lookup table: 0 = no escape needed, non-zero = escape index
-  // 1=&, 2=<, 3=>, 4="
-  static constexpr uint8_t kEscapeTable[256] = {
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x00-0x0F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x10-0x1F
-      0,
-      0,
-      4,
-      0,
-      0,
-      0,
-      1,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x20-0x2F: " at 0x22,
-          // & at 0x26
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      2,
-      0,
-      3,
-      0,  // 0x30-0x3F: < at 0x3C,
-          // > at 0x3E
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x40-0x4F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x50-0x5F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x60-0x6F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x70-0x7F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x80-0xFF (high bytes)
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-  };
-  static constexpr const char* kEscapeStrings[] = {nullptr, "&amp;", "&lt;",
-                                                   "&gt;", "&quot;"};
-
-  std::pmr::string result;
-  result.reserve(text.size() + text.size() / 8);  // Slightly over-reserve
-
-  size_t i = 0;
-  while (i < text.size()) {
-    // Use SIMD-friendly helper to find next character needing escape
-    size_t next_special =
-        FindFirstSpecialChar(text.data() + i, text.size() - i, kEscapeTable);
-    // Batch copy non-escaped span
-    if (next_special > 0) {
-      result.append(text.data() + i, next_special);
-    }
-    i += next_special;
-    // Handle escaped character
-    if (i < text.size()) {
-      result +=
-          kEscapeStrings[kEscapeTable[static_cast<unsigned char>(text[i])]];
-      ++i;
-    }
-  }
-  return result;
-}
-
-// URL encoding for link destinations
-// Uses lookup table for O(1) character classification and precomputed hex table
-inline std::pmr::string EncodeUrl(std::string_view url) {
-  // Lookup table: 1 = character is safe (no encoding needed), 0 = needs
-  // encoding Safe chars: alphanumeric and -_.~/:?#@!$&'()*+,;=%
-  static constexpr uint8_t kSafeTable[256] = {
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x00-0x0F
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x10-0x1F
-      0,
-      1,
-      0,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,  // 0x20-0x2F:
-          // !#$%&'()*+,-./
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      1,
-      0,
-      1,  // 0x30-0x3F: 0-9:;=?
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,  // 0x40-0x4F: @A-O
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      0,
-      0,
-      1,  // 0x50-0x5F: P-Z_
-      0,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,  // 0x60-0x6F: a-o
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      0,
-      1,
-      0,  // 0x70-0x7F: p-z~
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x80-0xFF
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-  };
-  // Hex encoding lookup (avoids snprintf)
-  static constexpr char kHexChars[] = "0123456789ABCDEF";
-
-  std::pmr::string result;
-  result.reserve(url.size() + url.size() / 4);
-
-  size_t i = 0;
-  while (i < url.size()) {
-    // Use SIMD-friendly helper to find first unsafe character
-    size_t next_unsafe =
-        FindFirstUnsafeChar(url.data() + i, url.size() - i, kSafeTable);
-    // Batch copy safe span
-    if (next_unsafe > 0) {
-      result.append(url.data() + i, next_unsafe);
-    }
-    i += next_unsafe;
-    // Encode unsafe character
-    if (i < url.size()) {
-      unsigned char c = static_cast<unsigned char>(url[i]);
-      result += '%';
-      result += kHexChars[c >> 4];
-      result += kHexChars[c & 0x0F];
-      ++i;
-    }
-  }
-  return result;
-}
-
-// Trim leading and trailing whitespace
-inline std::string_view Trim(std::string_view s) {
-  size_t start = 0;
-  while (start < s.size() && IsUnicodeWhitespace(s[start])) {
-    ++start;
-  }
-  size_t end = s.size();
-  while (end > start && IsUnicodeWhitespace(s[end - 1])) {
-    --end;
-  }
-  return s.substr(start, end - start);
-}
-
-// Trim only leading whitespace
-inline std::string_view TrimLeft(std::string_view s) {
-  size_t start = 0;
-  while (start < s.size() && IsUnicodeWhitespace(s[start])) {
-    ++start;
-  }
-  return s.substr(start);
-}
-
-// Count leading spaces (tabs count as 4 spaces to next tab stop)
-inline int CountIndent(std::string_view line, int* consumed_chars = nullptr) {
-  int indent = 0;
-  size_t i = 0;
-  for (; i < line.size(); ++i) {
-    if (line[i] == ' ') {
-      ++indent;
-    } else if (line[i] == '\t') {
-      indent = (indent / 4 + 1) * 4;  // Advance to next tab stop
-    } else {
-      break;
-    }
-  }
-  if (consumed_chars) {
-    *consumed_chars = static_cast<int>(i);
-  }
-  return indent;
-}
-
-// Remove N spaces of indentation (handling tabs)
-// Optimized with fast path for common case of n spaces at start
-inline std::pmr::string RemoveIndent(std::string_view line, int n) {
-  if (n <= 0) {
-    return std::pmr::string(line);
-  }
-
-  // Fast path: check if we have n spaces at the start (no tabs)
-  size_t space_count = 0;
-  while (space_count < line.size() && line[space_count] == ' ') {
-    ++space_count;
-  }
-  if (space_count >= static_cast<size_t>(n)) {
-    // Common case: just skip n spaces, return rest
-    return std::pmr::string(line.substr(n));
-  }
-
-  // Slow path: handle tabs
-  std::pmr::string result;
-  int removed = 0;
-  size_t i = 0;
-
-  while (i < line.size() && removed < n) {
-    if (line[i] == ' ') {
-      ++removed;
-      ++i;
-    } else if (line[i] == '\t') {
-      int tab_width = 4 - (removed % 4);
-      if (removed + tab_width <= n) {
-        removed += tab_width;
-        ++i;
-      } else {
-        // Partial tab - add remaining spaces
-        int remaining = n - removed;
-        removed = n;
-        ++i;
-        // Add spaces for the portion of the tab we didn't use
-        int leftover = tab_width - remaining;
-        result.append(leftover, ' ');
-      }
-    } else {
-      break;
-    }
-  }
-
-  result += line.substr(i);
-  return result;
-}
-
-// Remove blockquote prefix (> and optional following space) with proper tab
-// handling Returns the remaining content with proper indentation preserved
-inline std::pmr::string RemoveBlockQuotePrefix(std::string_view line) {
-  size_t i = 0;
-  int column = 0;
-
-  // Skip leading whitespace (up to 3 spaces)
-  while (i < line.size() && column < 3) {
-    if (line[i] == ' ') {
-      ++column;
-      ++i;
-    } else if (line[i] == '\t') {
-      int next_col = (column / 4 + 1) * 4;
-      if (next_col <= 3) {
-        column = next_col;
-        ++i;
-      } else {
-        break;
-      }
-    } else {
-      break;
-    }
-  }
-
-  // Check for >
-  if (i >= line.size() || line[i] != '>') {
-    return std::pmr::string(line);
-  }
-  ++i;
-  ++column;
-
-  // Handle optional space after > (can be partial tab)
-  int content_start_column = column;
-  if (i < line.size()) {
-    if (line[i] == ' ') {
-      ++i;
-      content_start_column = column + 1;
-    } else if (line[i] == '\t') {
-      // Tab after > - consume part of the tab as the "optional space"
-      // The remaining virtual spaces stay as indentation
-      int tab_end = (column / 4 + 1) * 4;
-      int spaces_from_tab = tab_end - column;
-      // Consume one space's worth, rest becomes leading indent
-      ++i;
-      content_start_column = tab_end;
-      // The remaining (spaces_from_tab - 1) spaces become content indent
-      std::pmr::string result;
-      for (int j = 0; j < spaces_from_tab - 1; ++j) {
-        result += ' ';
-      }
-      // Expand remaining tabs in the content
-      int col = content_start_column;
-      while (i < line.size()) {
-        if (line[i] == '\t') {
-          int next_col = (col / 4 + 1) * 4;
-          for (int k = 0; k < next_col - col; ++k) {
-            result += ' ';
-          }
-          col = next_col;
-        } else {
-          result += line[i];
-          ++col;
-        }
-        ++i;
-      }
-      return result;
-    }
-  }
-
-  // Expand any remaining tabs in content
-  std::pmr::string result;
-  int col = content_start_column;
-  while (i < line.size()) {
-    if (line[i] == '\t') {
-      int next_col = (col / 4 + 1) * 4;
-      for (int k = 0; k < next_col - col; ++k) {
-        result += ' ';
-      }
-      col = next_col;
-    } else {
-      result += line[i];
-      ++col;
-    }
-    ++i;
-  }
-  return result;
-}
-
-// Expand tabs to spaces (tab stops every 4 columns)
-// Optimized with fast path and batch copying
-inline std::pmr::string ExpandTabs(std::string_view line) {
-  // Fast path: no tabs present
-  size_t first_tab = line.find('\t');
-  if (first_tab == std::string_view::npos) {
-    return std::pmr::string(line);  // No tabs, zero-copy
-  }
-
-  std::pmr::string result;
-  result.reserve(line.size() + 16);  // Extra space for tab expansion
-
-  // Copy everything before first tab
-  result.append(line.data(), first_tab);
-  int column = static_cast<int>(first_tab);
-
-  for (size_t i = first_tab; i < line.size(); ++i) {
-    char c = line[i];
-    if (c == '\t') {
-      int next_col = (column / 4 + 1) * 4;
-      int spaces = next_col - column;
-      result.append(spaces, ' ');
-      column = next_col;
-    } else {
-      result += c;
-      ++column;
-    }
-  }
-  return result;
-}
-
-// Check if line is blank (only whitespace)
-// Uses lookup table for O(1) per-character checks
-inline bool IsBlankLine(std::string_view line) {
-  // Lookup table: 1 = blank character (space, tab, \r, \n), 0 = non-blank
-  static constexpr uint8_t kBlankTable[256] = {
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      1,
-      1,
-      0,
-      0,
-      1,
-      0,
-      0,  // 0x00-0x0F: tab,lf,cr
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x10-0x1F
-      1,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x20-0x2F: space
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,  // 0x30-0xFF (all
-          // non-blank)
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-  };
-  // Use SIMD-friendly helper for bulk processing
-  if (line.size() >= 8) {
-    return IsSpanBlank(line.data(), line.size());
-  }
-  // Scalar fallback for short lines
-  for (char c : line) {
-    if (!kBlankTable[static_cast<unsigned char>(c)]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// =============================================================================
-// LineBuffer - Cache-friendly line storage
-// =============================================================================
-// Instead of vector<string> (many allocations, poor cache locality),
-// stores line offsets into a contiguous buffer. Only copies data when
-// null characters need replacement.
-
-class LineBuffer {
+// Sixteen bytes processed together. Comparisons yield 0xFF or 0x00 per byte.
+class Vec16 {
  public:
-  explicit LineBuffer(std::string_view input) {
-    if (input.empty()) [[unlikely]] {
-      return;
-    }
+#if defined(MARKUS_SSE2_)
+  using Register = __m128i;
+#elif defined(MARKUS_NEON_)
+  using Register = uint8x16_t;
+#else
+  using Register = std::array<uint8_t, 16>;
+#endif
 
-    // First pass: check for nulls and count lines
-    bool has_nulls = false;
-    size_t line_count = 1;
-    for (size_t i = 0; i < input.size(); ++i) {
-      if (input[i] == '\0') has_nulls = true;
-      if (input[i] == '\n')
-        ++line_count;
-      else if (input[i] == '\r') {
-        ++line_count;
-        if (i + 1 < input.size() && input[i + 1] == '\n') ++i;
-      }
-    }
+  Vec16() = default;
+  MARKUS_ALWAYS_INLINE_ explicit Vec16(Register r) : r_(r) {}
 
-    // Reserve space for line offsets (cache-friendly contiguous array)
-    line_offsets_.reserve(line_count + 1);
-
-    if (has_nulls) [[unlikely]] {
-      // Slow path: copy and replace nulls
-      buffer_.reserve(input.size() +
-                      line_count);  // Extra for replacement chars
-      size_t line_start = 0;
-      for (size_t i = 0; i < input.size(); ++i) {
-        char c = input[i];
-        if (c == '\n') {
-          line_offsets_.push_back({line_start, buffer_.size() - line_start});
-          line_start = buffer_.size();
-        } else if (c == '\r') {
-          line_offsets_.push_back({line_start, buffer_.size() - line_start});
-          if (i + 1 < input.size() && input[i + 1] == '\n') ++i;
-          line_start = buffer_.size();
-        } else if (c == '\0') {
-          buffer_ += "\xEF\xBF\xBD";  // UTF-8 replacement character
-        } else {
-          buffer_ += c;
-        }
-      }
-      // Add final line
-      if (buffer_.size() > line_start ||
-          (!input.empty() && (input.back() == '\n' || input.back() == '\r'))) {
-        line_offsets_.push_back({line_start, buffer_.size() - line_start});
-      }
-      data_ptr_ = buffer_.data();
-    } else {
-      // Fast path: just store offsets into original input (zero-copy)
-      data_ptr_ = input.data();
-      size_t line_start = 0;
-      for (size_t i = 0; i < input.size(); ++i) {
-        char c = input[i];
-        if (c == '\n') {
-          line_offsets_.push_back({line_start, i - line_start});
-          line_start = i + 1;
-        } else if (c == '\r') {
-          line_offsets_.push_back({line_start, i - line_start});
-          if (i + 1 < input.size() && input[i + 1] == '\n') ++i;
-          line_start = i + 1;
-        }
-      }
-      // Add final line
-      if (input.size() > line_start ||
-          (!input.empty() && (input.back() == '\n' || input.back() == '\r'))) {
-        line_offsets_.push_back({line_start, input.size() - line_start});
-      }
-    }
+  static MARKUS_ALWAYS_INLINE_ Vec16 Load(const char* p) {
+#if defined(MARKUS_SSE2_)
+    return Vec16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+#elif defined(MARKUS_NEON_)
+    return Vec16(vld1q_u8(reinterpret_cast<const uint8_t*>(p)));
+#else
+    Register r;
+    std::memcpy(r.data(), p, 16);
+    return Vec16(r);
+#endif
   }
 
-  size_t size() const { return line_offsets_.size(); }
-  bool empty() const { return line_offsets_.empty(); }
+  static MARKUS_ALWAYS_INLINE_ Vec16 Splat(uint8_t byte) {
+#if defined(MARKUS_SSE2_)
+    return Vec16(_mm_set1_epi8(static_cast<char>(byte)));
+#elif defined(MARKUS_NEON_)
+    return Vec16(vdupq_n_u8(byte));
+#else
+    Register r;
+    r.fill(byte);
+    return Vec16(r);
+#endif
+  }
 
-  std::string_view operator[](size_t idx) const {
-    const auto& [offset, len] = line_offsets_[idx];
-    return std::string_view(data_ptr_ + offset, len);
+  // Loads `size` < 16 bytes. The others are zero.
+  static MARKUS_ALWAYS_INLINE_ Vec16 LoadPartial(const char* p, size_t size) {
+    char bytes[16] = {};
+    if (size >= 8) {
+      std::memcpy(bytes, p, 8);
+      std::memcpy(bytes + size - 8, p + size - 8, 8);
+    } else if (size >= 4) {
+      std::memcpy(bytes, p, 4);
+      std::memcpy(bytes + size - 4, p + size - 4, 4);
+    } else if (size > 0) {
+      bytes[0] = p[0];
+      bytes[size / 2] = p[size / 2];
+      bytes[size - 1] = p[size - 1];
+    }
+    return Load(bytes);
+  }
+
+  MARKUS_ALWAYS_INLINE_ void Store(char* p) const {
+#if defined(MARKUS_SSE2_)
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(p), r_);
+#elif defined(MARKUS_NEON_)
+    vst1q_u8(reinterpret_cast<uint8_t*>(p), r_);
+#else
+    std::memcpy(p, r_.data(), 16);
+#endif
+  }
+
+  friend MARKUS_ALWAYS_INLINE_ Vec16 operator|(Vec16 a, Vec16 b) {
+#if defined(MARKUS_SSE2_)
+    return Vec16(_mm_or_si128(a.r_, b.r_));
+#elif defined(MARKUS_NEON_)
+    return Vec16(vorrq_u8(a.r_, b.r_));
+#else
+    for (int i = 0; i < 16; ++i) a.r_[i] |= b.r_[i];
+    return a;
+#endif
+  }
+
+  friend MARKUS_ALWAYS_INLINE_ Vec16 operator&(Vec16 a, Vec16 b) {
+#if defined(MARKUS_SSE2_)
+    return Vec16(_mm_and_si128(a.r_, b.r_));
+#elif defined(MARKUS_NEON_)
+    return Vec16(vandq_u8(a.r_, b.r_));
+#else
+    for (int i = 0; i < 16; ++i) a.r_[i] &= b.r_[i];
+    return a;
+#endif
+  }
+
+  friend MARKUS_ALWAYS_INLINE_ Vec16 operator^(Vec16 a, Vec16 b) {
+#if defined(MARKUS_SSE2_)
+    return Vec16(_mm_xor_si128(a.r_, b.r_));
+#elif defined(MARKUS_NEON_)
+    return Vec16(veorq_u8(a.r_, b.r_));
+#else
+    for (int i = 0; i < 16; ++i) a.r_[i] ^= b.r_[i];
+    return a;
+#endif
+  }
+
+  MARKUS_ALWAYS_INLINE_ Vec16 Equals(uint8_t byte) const {
+#if defined(MARKUS_SSE2_)
+    return Vec16(_mm_cmpeq_epi8(r_, Splat(byte).r_));
+#elif defined(MARKUS_NEON_)
+    return Vec16(vceqq_u8(r_, Splat(byte).r_));
+#else
+    Vec16 result = *this;
+    for (uint8_t& b : result.r_) b = b == byte ? 0xFF : 0;
+    return result;
+#endif
+  }
+
+  // Bytes in the inclusive range [low, high].
+  MARKUS_ALWAYS_INLINE_ Vec16 InRange(uint8_t low, uint8_t high) const {
+    const uint8_t width = static_cast<uint8_t>(high - low);
+#if defined(MARKUS_SSE2_)
+    const __m128i shifted = _mm_sub_epi8(r_, Splat(low).r_);
+    return Vec16(
+        _mm_cmpeq_epi8(_mm_min_epu8(shifted, Splat(width).r_), shifted));
+#elif defined(MARKUS_NEON_)
+    return Vec16(vcleq_u8(vsubq_u8(r_, Splat(low).r_), Splat(width).r_));
+#else
+    Vec16 result = *this;
+    for (uint8_t& b : result.r_) {
+      b = static_cast<uint8_t>(b - low) <= width ? 0xFF : 0;
+    }
+    return result;
+#endif
+  }
+
+  // Bit i of the result is set if byte i of a comparison result is 0xFF.
+  MARKUS_ALWAYS_INLINE_ uint32_t Mask() const {
+#if defined(MARKUS_SSE2_)
+    return static_cast<uint32_t>(_mm_movemask_epi8(r_));
+#elif defined(MARKUS_NEON_)
+    const uint8x16_t bits = vandq_u8(r_, BitOfLane());
+    return vaddv_u8(vget_low_u8(bits)) |
+           static_cast<uint32_t>(vaddv_u8(vget_high_u8(bits))) << 8;
+#else
+    uint32_t mask = 0;
+    for (int i = 0; i < 16; ++i) mask |= (r_[i] & 1u) << i;
+    return mask;
+#endif
+  }
+
+  // Concatenates the masks of four vectors; `a` provides the low bits.
+  static MARKUS_ALWAYS_INLINE_ uint64_t Mask64(Vec16 a, Vec16 b, Vec16 c,
+                                               Vec16 d) {
+#if defined(MARKUS_NEON_)
+    const uint8x16_t lane = BitOfLane();
+    const uint8x16_t ab = vpaddq_u8(vandq_u8(a.r_, lane), vandq_u8(b.r_, lane));
+    const uint8x16_t cd = vpaddq_u8(vandq_u8(c.r_, lane), vandq_u8(d.r_, lane));
+    const uint8x16_t abcd = vpaddq_u8(ab, cd);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(abcd, abcd)), 0);
+#else
+    return uint64_t{a.Mask()} | uint64_t{b.Mask()} << 16 |
+           uint64_t{c.Mask()} << 32 | uint64_t{d.Mask()} << 48;
+#endif
   }
 
  private:
-  struct LineOffset {
-    size_t offset;
-    size_t length;
+#if defined(MARKUS_NEON_)
+  static MARKUS_ALWAYS_INLINE_ uint8x16_t BitOfLane() {
+    static constexpr uint8_t kBits[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                          1, 2, 4, 8, 16, 32, 64, 128};
+    return vld1q_u8(kBits);
+  }
+#endif
+
+  Register r_;
+};
+
+// Text handed to the inline scanner and the emitter is followed by at least
+// this many readable bytes, so that they can work on whole vectors.
+inline constexpr uint32_t kPadding = 64;
+
+// The bytes that must be escaped in HTML text: " & < >
+MARKUS_ALWAYS_INLINE_ Vec16 HtmlSpecials(Vec16 v) {
+  return (v | Vec16::Splat('"' ^ '&')).Equals('&') |
+         (v | Vec16::Splat('<' ^ '>')).Equals('>');
+}
+
+// The bytes that may matter to the inline scanner: any of " & * < > [ \ ] _ `
+// (and ^, which is harmless), and newlines that follow a space. All other
+// newlines are plain text. Reads p[-1] through p[15].
+MARKUS_ALWAYS_INLINE_ Vec16 InlineSpecials(const char* p) {
+  const Vec16 v = Vec16::Load(p);
+  const Vec16 previous = Vec16::Load(p - 1);
+  return HtmlSpecials(v) | v.Equals('*') | v.InRange('[', '`') |
+         (v.Equals('\n') & previous.Equals(' '));
+}
+
+// The same for p[0] through p[63], as a bit mask.
+MARKUS_ALWAYS_INLINE_ uint64_t InlineSpecials64(const char* p) {
+  return Vec16::Mask64(InlineSpecials(p), InlineSpecials(p + 16),
+                       InlineSpecials(p + 32), InlineSpecials(p + 48));
+}
+
+// =============================================================================
+// Character Classes
+// =============================================================================
+
+enum CharClass : uint16_t {
+  kBlank = 1 << 0,         // Space and tab.
+  kWhitespace = 1 << 1,    // Space, tab and newline.
+  kPunctuation = 1 << 2,   // ASCII punctuation; what a backslash can escape.
+  kDigit = 1 << 3,         //
+  kLetter = 1 << 4,        //
+  kTagName = 1 << 5,       // Letters, digits and "-".
+  kAttribute = 1 << 6,     // Letters, digits and "_.:-".
+  kUnquoted = 1 << 7,      // Allowed in an unquoted attribute value.
+  kScheme = 1 << 8,        // Letters, digits and "+.-".
+  kEmail = 1 << 9,         // Allowed before the "@" of an email autolink.
+  kUrlSafe = 1 << 10,      // Not percent-encoded in link destinations.
+  kDestination = 1 << 11,  // Needs attention in a link destination.
+  kPlainUrl = 1 << 12,     // Like kUrlSafe, and not special in HTML.
+  kBlockStart = 1 << 13,   // Blank, or may begin a block besides a paragraph.
+};
+
+inline constexpr std::array<uint16_t, 256> kCharClasses = [] {
+  std::array<uint16_t, 256> table{};
+  const auto add = [&table](std::string_view chars, unsigned classes) {
+    for (char c : chars) {
+      uint16_t& entry = table[static_cast<unsigned char>(c)];
+      entry = static_cast<uint16_t>(entry | classes);
+    }
   };
-  std::pmr::vector<LineOffset> line_offsets_;  // Contiguous array of offsets
-  std::pmr::string buffer_;                    // Only used if nulls present
-  const char* data_ptr_ = nullptr;  // Points to buffer_ or original input
-};
-
-// Legacy SplitLines for compatibility (used by some functions)
-inline std::pmr::vector<std::pmr::string> SplitLines(std::string_view input) {
-  LineBuffer buf(input);
-  std::pmr::vector<std::pmr::string> lines;
-  lines.reserve(buf.size());
-  for (size_t i = 0; i < buf.size(); ++i) {
-    lines.emplace_back(buf[i]);
+  table.fill(kUnquoted);
+  for (char c : std::string_view(" \t\n\"'=<>`")) {
+    table[static_cast<unsigned char>(c)] = 0;
   }
-  return lines;
+  constexpr unsigned kAlnum =
+      kTagName | kAttribute | kScheme | kEmail | kUrlSafe | kPlainUrl;
+  add("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", kLetter | kAlnum);
+  add("0123456789", kDigit | kAlnum | kBlockStart);
+  add(" \t", kBlank);
+  add(" \t\n", kWhitespace);
+  add("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", kPunctuation);
+  add("-", kTagName);
+  add("_.:-", kAttribute);
+  add("+.-", kScheme);
+  add(".!#$%&'*+/=?^_`{|}~-", kEmail);
+  add("-_.~/:?#@!$&'()*+,;=%", kUrlSafe);
+  add("-_.~/:?#@!$'()*+,;=%", kPlainUrl);
+  add(" \t\n\v\f()\\", kDestination);
+  add(" \t>#`~<=-*_+", kBlockStart);
+  return table;
+}();
+
+MARKUS_ALWAYS_INLINE_ bool Is(char c, unsigned classes) {
+  return (kCharClasses[static_cast<unsigned char>(c)] & classes) != 0;
 }
 
-// Helper for transparent string_view lookup in unordered_map
-struct StringHash {
-  using is_transparent = void;
-  size_t operator()(std::string_view sv) const noexcept {
-    return std::hash<std::string_view>{}(sv);
-  }
-  size_t operator()(const std::pmr::string& s) const noexcept {
-    return std::hash<std::string_view>{}(s);
-  }
-};
-
-struct StringEqual {
-  using is_transparent = void;
-  bool operator()(std::string_view lhs, std::string_view rhs) const noexcept {
-    return lhs == rhs;
-  }
-};
-
-// HTML named entity map (common entities from CommonMark spec)
-// Uses transparent lookup to avoid string_view->string conversion
-inline std::string_view LookupHtmlEntity(std::string_view name) {
-  // This is a subset - full CommonMark compliance requires all HTML5 entities
-  static const std::pmr::unordered_map<std::pmr::string, std::string_view,
-                                       StringHash, StringEqual>
-      entities = {
-          {"nbsp", "\xC2\xA0"},
-          {"amp", "&"},
-          {"lt", "<"},
-          {"gt", ">"},
-          {"quot", "\""},
-          {"apos", "'"},
-          {"copy", "\xC2\xA9"},
-          {"reg", "\xC2\xAE"},
-          {"AElig", "\xC3\x86"},
-          {"Dcaron", "\xC4\x8E"},
-          {"frac34", "\xC2\xBE"},
-          {"HilbertSpace", "\xE2\x84\x8B"},
-          {"DifferentialD", "\xE2\x85\x86"},
-          {"ClockwiseContourIntegral", "\xE2\x88\xB2"},
-          {"ngE", "\xE2\x89\xA7\xCC\xB8"},
-          {"ouml", "\xC3\xB6"},
-          {"Ouml", "\xC3\x96"},
-          {"auml", "\xC3\xA4"},
-          {"Auml", "\xC3\x84"},
-          {"uuml", "\xC3\xBC"},
-          {"Uuml", "\xC3\x9C"},
-          {"szlig", "\xC3\x9F"},
-          {"euro", "\xE2\x82\xAC"},
-          {"pound", "\xC2\xA3"},
-          {"yen", "\xC2\xA5"},
-          {"cent", "\xC2\xA2"},
-          {"deg", "\xC2\xB0"},
-          {"plusmn", "\xC2\xB1"},
-          {"times", "\xC3\x97"},
-          {"divide", "\xC3\xB7"},
-          {"frac12", "\xC2\xBD"},
-          {"frac14", "\xC2\xBC"},
-          {"para", "\xC2\xB6"},
-          {"sect", "\xC2\xA7"},
-          {"dagger", "\xE2\x80\xA0"},
-          {"Dagger", "\xE2\x80\xA1"},
-          {"bull", "\xE2\x80\xA2"},
-          {"hellip", "\xE2\x80\xA6"},
-          {"ndash", "\xE2\x80\x93"},
-          {"mdash", "\xE2\x80\x94"},
-          {"lsquo", "\xE2\x80\x98"},
-          {"rsquo", "\xE2\x80\x99"},
-          {"ldquo", "\xE2\x80\x9C"},
-          {"rdquo", "\xE2\x80\x9D"},
-          {"laquo", "\xC2\xAB"},
-          {"raquo", "\xC2\xBB"},
-          {"trade", "\xE2\x84\xA2"},
-          {"larr", "\xE2\x86\x90"},
-          {"rarr", "\xE2\x86\x92"},
-          {"uarr", "\xE2\x86\x91"},
-          {"darr", "\xE2\x86\x93"},
-          {"harr", "\xE2\x86\x94"},
-          {"spades", "\xE2\x99\xA0"},
-          {"clubs", "\xE2\x99\xA3"},
-          {"hearts", "\xE2\x99\xA5"},
-          {"diams", "\xE2\x99\xA6"},
-      };
-
-  auto it = entities.find(name);
-  if (it != entities.end()) {
-    return it->second;
-  }
-  return "";
+// Lower-cases ASCII letters; other bytes are unchanged.
+MARKUS_ALWAYS_INLINE_ constexpr char ToLower(char c) {
+  return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
-// Decode HTML entities (named, decimal, hex) and backslash escapes
-// Optimized with batch copying for better cache locality
-inline std::pmr::string DecodeEscapesAndEntities(std::string_view text) {
-  // Fast path: check if any processing needed
-  bool needs_processing = false;
-  for (char c : text) {
-    if (c == '\\' || c == '&') {
-      needs_processing = true;
-      break;
+// =============================================================================
+// Flat Arrays
+// =============================================================================
+
+// A growable array of trivially copyable records. The first `kInline` elements
+// live inside the object. Elements are not initialized until they are written.
+template <typename T, uint32_t kInline>
+class FlatArray {
+  static_assert(std::is_trivially_copyable_v<T> &&
+                std::is_trivially_default_constructible_v<T>);
+
+ public:
+  FlatArray() : data_(inline_), size_(0), capacity_(kInline) {}
+  FlatArray(const FlatArray&) = delete;
+  FlatArray& operator=(const FlatArray&) = delete;
+  ~FlatArray() {
+    if (data_ != inline_) std::allocator<T>().deallocate(data_, capacity_);
+  }
+
+  uint32_t size() const { return size_; }
+  bool empty() const { return size_ == 0; }
+  T* data() { return data_; }
+  const T* data() const { return data_; }
+  T* begin() { return data_; }
+  T* end() { return data_ + size_; }
+  const T* begin() const { return data_; }
+  const T* end() const { return data_ + size_; }
+  T& operator[](uint32_t i) { return data_[i]; }
+  const T& operator[](uint32_t i) const { return data_[i]; }
+  T& back() { return data_[size_ - 1]; }
+  const T& back() const { return data_[size_ - 1]; }
+
+  MARKUS_ALWAYS_INLINE_ void Push(const T& value) {
+    if (size_ == capacity_) [[unlikely]] {
+      const T copy = value;  // `value` may be an element of this array.
+      Grow(1);
+      data_[size_++] = copy;
+      return;
     }
-  }
-  if (!needs_processing) {
-    return std::pmr::string(text);  // Zero-copy for common case
+    data_[size_++] = value;
   }
 
-  std::pmr::string result;
-  result.reserve(text.size());
+  // Appends `count` uninitialized elements and returns the first one.
+  MARKUS_ALWAYS_INLINE_ T* Extend(uint32_t count) {
+    if (capacity_ - size_ < count) [[unlikely]] {
+      Grow(count);
+    }
+    T* result = data_ + size_;
+    size_ += count;
+    return result;
+  }
 
+  void Pop() { --size_; }
+  void Truncate(uint32_t size) { size_ = size; }
+  void Clear() { size_ = 0; }
+
+ private:
+  MARKUS_NOINLINE_ void Grow(uint32_t count) {
+    const uint64_t wanted =
+        std::max(uint64_t{capacity_} * 2, uint64_t{size_} + count);
+    const uint32_t capacity =
+        static_cast<uint32_t>(std::min(wanted, uint64_t{UINT32_MAX}));
+    if (capacity - size_ < count) std::abort();
+    T* data = std::allocator<T>().allocate(capacity);
+    std::memcpy(static_cast<void*>(data), data_, size_ * sizeof(T));
+    if (data_ != inline_) std::allocator<T>().deallocate(data_, capacity_);
+    data_ = data;
+    capacity_ = capacity;
+  }
+
+  T* data_;
+  uint32_t size_;
+  uint32_t capacity_;
+  T inline_[kInline];
+};
+
+// Scratch space for text that has to be assembled or rewritten.
+using TextBuffer = FlatArray<char, 1024>;
+
+inline void AppendText(std::string_view text, TextBuffer* out) {
+  if (text.empty()) return;
+  std::memcpy(out->Extend(static_cast<uint32_t>(text.size())), text.data(),
+              text.size());
+}
+
+inline std::string_view ViewOf(const TextBuffer& buffer) {
+  return {buffer.data(), buffer.size()};
+}
+
+// =============================================================================
+// UTF-8 and Unicode
+// =============================================================================
+
+inline constexpr uint32_t kReplacementCharacter = 0xFFFD;
+
+// Decodes the code point that starts at `p`, which must be before `end`.
+// Returns its length, or 0 if the bytes are not valid UTF-8.
+inline uint32_t DecodeUtf8(const char* p, const char* end, uint32_t* code) {
+  const auto byte = [p](int i) { return static_cast<uint8_t>(p[i]); };
+  const auto follows = [&byte](int i) { return (byte(i) & 0xC0) == 0x80; };
+  const ptrdiff_t left = end - p;
+  const uint32_t lead = byte(0);
+  if (lead < 0x80) {
+    *code = lead;
+    return 1;
+  }
+  if (lead < 0xE0) {
+    if (lead < 0xC2 || left < 2 || !follows(1)) return 0;
+    *code = (lead & 0x1F) << 6 | (byte(1) & 0x3F);
+    return 2;
+  }
+  if (lead < 0xF0) {
+    if (left < 3 || !follows(1) || !follows(2)) return 0;
+    *code = (lead & 0x0F) << 12 | (byte(1) & 0x3F) << 6 | (byte(2) & 0x3F);
+    return *code >= 0x800 && (*code < 0xD800 || *code > 0xDFFF) ? 3 : 0;
+  }
+  if (left < 4 || !follows(1) || !follows(2) || !follows(3)) return 0;
+  *code = (lead & 0x07) << 18 | (byte(1) & 0x3F) << 12 | (byte(2) & 0x3F) << 6 |
+          (byte(3) & 0x3F);
+  return lead < 0xF8 && *code >= 0x10000 && *code <= 0x10FFFF ? 4 : 0;
+}
+
+// Encodes `code` into `out`, which has room for 4 bytes. Returns the length.
+constexpr uint32_t EncodeUtf8(uint32_t code, char* out) {
+  const auto trail = [code](int shift) {
+    return static_cast<char>(0x80 | ((code >> shift) & 0x3F));
+  };
+  if (code < 0x80) {
+    out[0] = static_cast<char>(code);
+    return 1;
+  }
+  if (code < 0x800) {
+    out[0] = static_cast<char>(0xC0 | code >> 6);
+    out[1] = trail(0);
+    return 2;
+  }
+  if (code < 0x10000) {
+    out[0] = static_cast<char>(0xE0 | code >> 12);
+    out[1] = trail(6);
+    out[2] = trail(0);
+    return 3;
+  }
+  out[0] = static_cast<char>(0xF0 | code >> 18);
+  out[1] = trail(12);
+  out[2] = trail(6);
+  out[3] = trail(0);
+  return 4;
+}
+
+// The functions below are defined at the end of the file, next to their tables.
+
+// True for code points outside ASCII with general category P or S.
+bool IsUnicodePunctuation(uint32_t code);
+
+// Appends the full case folding of a code point outside ASCII.
+void AppendCaseFolded(uint32_t code, TextBuffer* out);
+
+// Finds a named HTML5 entity ("amp", not "&amp;"). Returns its index or -1.
+int FindEntity(std::string_view name);
+
+// The UTF-8 text a named entity stands for. The view never expires.
+std::string_view EntityText(int index);
+
+inline bool IsUnicodeWhitespace(uint32_t code) {
+  return code == 0xA0 || code == 0x1680 || (code >= 0x2000 && code <= 0x200A) ||
+         code == 0x202F || code == 0x205F || code == 0x3000;
+}
+
+// =============================================================================
+// Entities, Escapes and URLs
+// =============================================================================
+
+// A decoded character reference such as "&copy;", "&#169;" or "&#xA9;".
+struct Entity {
+  uint32_t length = 0;  // Source bytes including & and ;, or 0 if invalid.
+  // Index of a named entity, or kNumeric | code point.
+  uint32_t value = 0;
+
+  static constexpr uint32_t kNumeric = uint32_t{1} << 31;
+};
+
+// Parses the character reference that starts at `p`, which points at "&".
+inline Entity ParseEntity(const char* p, const char* end) {
+  const char* const begin = p++;
+  uint32_t value = 0;
+  if (p < end && *p == '#') {
+    ++p;
+    const bool hex = p < end && (*p == 'x' || *p == 'X');
+    if (hex) ++p;
+    const char* const digits = p;
+    const int max_digits = hex ? 6 : 7;
+    for (; p < end && p - digits <= max_digits; ++p) {
+      if (Is(*p, kDigit)) {
+        value = value * (hex ? 16 : 10) + static_cast<uint32_t>(*p - '0');
+      } else if (hex && ToLower(*p) >= 'a' && ToLower(*p) <= 'f') {
+        value = value * 16 + static_cast<uint32_t>(ToLower(*p) - 'a' + 10);
+      } else {
+        break;
+      }
+    }
+    if (p == digits || p - digits > max_digits) return {};
+    if (value == 0 || value > 0x10FFFF || (value >= 0xD800 && value < 0xE000)) {
+      value = kReplacementCharacter;
+    }
+    value |= Entity::kNumeric;
+  } else {
+    const char* const name = p;
+    while (p < end && Is(*p, kLetter | kDigit) && p - name < 32) ++p;
+    if (p == end || *p != ';') return {};
+    const int index =
+        FindEntity(std::string_view(name, static_cast<size_t>(p - name)));
+    if (index < 0) return {};
+    value = static_cast<uint32_t>(index);
+  }
+  if (p == end || *p != ';') return {};
+  return {static_cast<uint32_t>(p + 1 - begin), value};
+}
+
+// Returns the text of an entity, using `buffer` if it is a numeric one.
+inline std::string_view DecodeEntity(uint32_t value, char (&buffer)[4]) {
+  if ((value & Entity::kNumeric) == 0) {
+    return EntityText(static_cast<int>(value));
+  }
+  return {buffer, EncodeUtf8(value & ~Entity::kNumeric, buffer)};
+}
+
+// True if `text` contains a backslash or an ampersand.
+inline bool HasEscapes(std::string_view text) {
   size_t i = 0;
-  while (i < text.size()) {
-    // Find span of characters that don't need processing
-    size_t span_start = i;
-    while (i < text.size() && text[i] != '\\' && text[i] != '&') {
-      ++i;
-    }
-    // Batch copy the span
-    if (i > span_start) {
-      result.append(text.data() + span_start, i - span_start);
-    }
-    if (i >= text.size()) break;
+  for (; i + 16 <= text.size(); i += 16) {
+    const Vec16 v = Vec16::Load(text.data() + i);
+    if ((v.Equals('\\') | v.Equals('&')).Mask() != 0) return true;
+  }
+  for (; i < text.size(); ++i) {
+    if (text[i] == '\\' || text[i] == '&') return true;
+  }
+  return false;
+}
 
-    // Backslash escape
-    if (text[i] == '\\' && i + 1 < text.size() &&
-        IsAsciiPunctuation(text[i + 1])) {
-      result += text[i + 1];
-      i += 2;
+// Appends `text` with character references resolved, and backslash escapes too
+// unless the text comes from an autolink.
+inline void AppendUnescaped(std::string_view text, TextBuffer* out,
+                            bool is_autolink = false) {
+  if (!HasEscapes(text)) return AppendText(text, out);
+  const char* p = text.data();
+  const char* const end = p + text.size();
+  while (p < end) {
+    if (*p == '\\' && p + 1 < end && Is(p[1], kPunctuation) && !is_autolink) {
+      out->Push(p[1]);
+      p += 2;
       continue;
     }
-
-    // HTML entity
-    if (text[i] == '&' && i + 1 < text.size()) {
-      size_t start = i + 1;
-
-      // Numeric character reference
-      if (text[start] == '#') {
-        size_t num_start = start + 1;
-        bool is_hex = false;
-
-        if (num_start < text.size() &&
-            (text[num_start] == 'x' || text[num_start] == 'X')) {
-          is_hex = true;
-          ++num_start;
-        }
-
-        size_t num_end = num_start;
-        if (is_hex) {
-          while (num_end < text.size() &&
-                 std::isxdigit(static_cast<unsigned char>(text[num_end]))) {
-            ++num_end;
-          }
-        } else {
-          while (num_end < text.size() &&
-                 std::isdigit(static_cast<unsigned char>(text[num_end]))) {
-            ++num_end;
-          }
-        }
-
-        if (num_end > num_start && num_end < text.size() &&
-            text[num_end] == ';') {
-          std::string num_str(text.substr(num_start, num_end - num_start));
-          try {
-            uint32_t code_point;
-            if (is_hex) {
-              code_point =
-                  static_cast<uint32_t>(std::stoul(num_str, nullptr, 16));
-            } else {
-              code_point =
-                  static_cast<uint32_t>(std::stoul(num_str, nullptr, 10));
-            }
-            result += CodePointToUtf8(code_point);
-            i = num_end + 1;
-            continue;
-          } catch (...) {
-            // Invalid number, treat as literal
-          }
-        }
-      } else {
-        // Named entity
-        size_t name_end = start;
-        while (name_end < text.size() &&
-               std::isalnum(static_cast<unsigned char>(text[name_end]))) {
-          ++name_end;
-        }
-
-        if (name_end > start && name_end < text.size() &&
-            text[name_end] == ';') {
-          std::string_view entity =
-              LookupHtmlEntity(text.substr(start, name_end - start));
-          if (!entity.empty()) {
-            result += entity;
-            i = name_end + 1;
-            continue;
-          }
-        }
+    if (*p == '&') {
+      const Entity entity = ParseEntity(p, end);
+      if (entity.length != 0) {
+        char buffer[4];
+        AppendText(DecodeEntity(entity.value, buffer), out);
+        p += entity.length;
+        continue;
       }
     }
-
-    // No escape/entity matched, add literal character
-    result += text[i];
-    ++i;
+    out->Push(*p++);
   }
-
-  return result;
 }
 
-// Decode backslash escapes only (no entities)
-// Optimized with fast path and batch copying
-inline std::pmr::string DecodeEscapes(std::string_view text) {
-  // Fast path: check if any escapes present
-  if (text.find('\\') == std::string_view::npos) {
-    return std::pmr::string(text);  // No escapes, zero-copy
+// True if a link destination needs neither unescaping, percent-encoding nor
+// HTML escaping. May return false for text that does not need them either.
+inline bool IsPlainUrl(std::string_view url) {
+  for (char c : url) {
+    if (!Is(c, kPlainUrl)) return false;
+  }
+  return true;
+}
+
+// Appends a link destination like AppendUnescaped(), and percent-encodes the
+// characters that are not allowed in URLs.
+inline void AppendUrl(std::string_view url, TextBuffer* out,
+                      bool is_autolink = false) {
+  const uint32_t start = out->size();
+  AppendUnescaped(url, out, is_autolink);
+  uint32_t unsafe = 0;
+  for (uint32_t i = start; i < out->size(); ++i) {
+    unsafe += Is((*out)[i], kUrlSafe) ? 0 : 1;
+  }
+  if (unsafe == 0) return;
+  // Expand in place, from the back.
+  uint32_t from = out->size();
+  out->Extend(unsafe * 2);
+  uint32_t to = out->size();
+  char* const text = out->data();
+  while (from != to) {
+    const unsigned char c = static_cast<unsigned char>(text[--from]);
+    if (Is(static_cast<char>(c), kUrlSafe)) {
+      text[--to] = static_cast<char>(c);
+    } else {
+      text[--to] = "0123456789ABCDEF"[c & 15];
+      text[--to] = "0123456789ABCDEF"[c >> 4];
+      text[--to] = '%';
+    }
+  }
+}
+
+// =============================================================================
+// Shared Syntax
+// =============================================================================
+//
+// Scanners take the text as [p, end) and return the position after what they
+// matched, or null if there is no match.
+
+inline const char* SkipBlanks(const char* p, const char* end) {
+  while (p < end && Is(*p, kBlank)) ++p;
+  return p;
+}
+
+inline const char* SkipWhitespace(const char* p, const char* end) {
+  while (p < end && Is(*p, kWhitespace)) ++p;
+  return p;
+}
+
+// Skips blanks and at most one newline.
+inline const char* SkipToNextToken(const char* p, const char* end) {
+  p = SkipBlanks(p, end);
+  return p < end && *p == '\n' ? SkipBlanks(p + 1, end) : p;
+}
+
+inline std::string_view TextBetween(const char* begin, const char* end) {
+  return {begin, static_cast<size_t>(end - begin)};
+}
+
+// A link label has at most 999 characters.
+inline bool IsLabelTooLong(std::string_view label) {
+  if (label.size() <= 999) return false;
+  if (label.size() > 999 * 4) return true;
+  size_t characters = 0;
+  for (char c : label) characters += (c & 0xC0) != 0x80 ? 1 : 0;
+  return characters > 999;
+}
+
+// Scans the text of a link label up to its closing bracket and returns the
+// position of that bracket. `p` is after the opening one.
+inline const char* ScanLabel(const char* p, const char* end) {
+  constexpr ptrdiff_t kMaxBytes = 999 * 4;
+  if (end - p > kMaxBytes) end = p + kMaxBytes + 1;
+  for (; p < end; ++p) {
+    if (*p == ']') return p;
+    if (*p == '[') return nullptr;
+    if (*p == '\\' && p + 1 < end && Is(p[1], kPunctuation)) ++p;
+  }
+  return nullptr;
+}
+
+// Scans a link destination and stores it without its angle brackets, if any.
+inline const char* ScanDestination(const char* p, const char* end,
+                                   std::string_view* destination) {
+  const char* const begin = p;
+  if (p < end && *p == '<') {
+    for (++p; p < end && *p != '\n' && *p != '<'; ++p) {
+      if (*p == '>') {
+        *destination = TextBetween(begin + 1, p);
+        return p + 1;
+      }
+      if (*p == '\\' && p + 1 < end && Is(p[1], kPunctuation)) ++p;
+    }
+    return nullptr;
+  }
+  constexpr int kMaxNesting = 32;
+  int nesting = 0;
+  for (; p < end; ++p) {
+    if (!Is(*p, kDestination)) continue;
+    if (*p == '\\') {
+      if (p + 1 < end && Is(p[1], kPunctuation)) ++p;
+    } else if (*p == '(') {
+      if (++nesting > kMaxNesting) return nullptr;
+    } else if (*p == ')' && nesting > 0) {
+      --nesting;
+    } else {
+      break;  // Whitespace, or the end of an inline link.
+    }
+  }
+  // Only an inline link may have an empty destination: "[a]()".
+  if (nesting != 0 || (p == begin && (p == end || *p != ')'))) return nullptr;
+  *destination = TextBetween(begin, p);
+  return p;
+}
+
+// Scans a link title and stores it without its quotes.
+inline const char* ScanTitle(const char* p, const char* end,
+                             std::string_view* title) {
+  if (p == end) return nullptr;
+  const char open = *p;
+  if (open != '"' && open != '\'' && open != '(') return nullptr;
+  const char close = open == '(' ? ')' : open;
+  const char* const begin = ++p;
+  for (; p < end; ++p) {
+    if (*p == close) {
+      *title = TextBetween(begin, p);
+      return p + 1;
+    }
+    if (*p == '(' && open == '(') return nullptr;
+    if (*p == '\\' && p + 1 < end) ++p;
+  }
+  return nullptr;
+}
+
+// Scans an open or closing HTML tag. `p` is after the "<".
+inline const char* ScanTag(const char* p, const char* end) {
+  const bool closing = p < end && *p == '/';
+  if (closing) ++p;
+  if (p == end || !Is(*p, kLetter)) return nullptr;
+  while (p < end && Is(*p, kTagName)) ++p;
+  if (closing) {
+    p = SkipWhitespace(p, end);
+    return p < end && *p == '>' ? p + 1 : nullptr;
+  }
+  while (true) {
+    const char* const name = SkipWhitespace(p, end);
+    if (name == end) return nullptr;
+    if (*name == '>') return name + 1;
+    if (*name == '/') {
+      return name + 1 < end && name[1] == '>' ? name + 2 : nullptr;
+    }
+    // Attributes must be separated from what is before them.
+    if (name == p) return nullptr;
+    if (!Is(*name, kLetter) && *name != '_' && *name != ':') return nullptr;
+    p = name + 1;
+    while (p < end && Is(*p, kAttribute)) ++p;
+    const char* value = SkipWhitespace(p, end);
+    if (value == end || *value != '=') continue;
+    value = SkipWhitespace(value + 1, end);
+    if (value == end) return nullptr;
+    if (*value == '"' || *value == '\'') {
+      p = static_cast<const char*>(
+          std::memchr(value + 1, *value, static_cast<size_t>(end - value - 1)));
+      if (p == nullptr) return nullptr;
+      ++p;
+    } else {
+      p = value;
+      while (p < end && Is(*p, kUnquoted)) ++p;
+      if (p == value) return nullptr;
+    }
+  }
+}
+
+// =============================================================================
+// Link References
+// =============================================================================
+
+// The document's link reference definitions. Definitions are appended while
+// blocks are parsed; Freeze() then sorts them by hash for lookup.
+class ReferenceTable {
+ public:
+  static constexpr uint32_t kNotFound = UINT32_MAX;
+
+  // Makes this table look up its entries in `map`, instead of having its own.
+  void UseMap(const LinkRefMap* map) { map_ = map; }
+
+  bool empty() const { return entries_.empty() && map_ == nullptr; }
+  uint32_t size() const { return keys_.size(); }
+
+  void Clear() {
+    entries_.Clear();
+    keys_.Clear();
+    index_.Clear();
+    text_.Clear();
   }
 
-  std::pmr::string result;
-  result.reserve(text.size());
+  std::string_view label(uint32_t i) const { return View(Get(i).label); }
+  std::string_view destination(uint32_t i) const {
+    return View(Get(i).destination);
+  }
+  std::string_view title(uint32_t i) const { return View(Get(i).title); }
 
-  size_t i = 0;
-  while (i < text.size()) {
-    // Find span without backslashes
-    size_t span_start = i;
-    while (i < text.size() && text[i] != '\\') {
-      ++i;
+  // Adds a definition, given the source text of its parts.
+  void Add(std::string_view label, std::string_view destination,
+           std::string_view title) {
+    Entry entry;
+    entry.label.begin = text_.size();
+    AppendNormalizedLabel(label, &text_);
+    entry.label.end = entry.destination.begin = text_.size();
+    AppendUrl(destination, &text_);
+    entry.destination.end = entry.title.begin = text_.size();
+    AppendUnescaped(title, &text_);
+    entry.title.end = text_.size();
+    keys_.Push({Hash(View(entry.label)), entries_.size()});
+    entries_.Push(entry);
+  }
+
+  // Ends the definitions. If a label was defined repeatedly, the first one
+  // counts. Limits the size of the text that Find() will hand out.
+  void Freeze(uint32_t source_size) {
+    if (entries_.empty()) return;
+    std::sort(keys_.begin(), keys_.end(), [this](const Key& a, const Key& b) {
+      const int order = Compare(a, b.hash, View(entries_[b.entry].label));
+      return order != 0 ? order < 0 : a.entry < b.entry;
+    });
+    const auto same_label = [this](const Key& a, const Key& b) {
+      return Compare(a, b.hash, View(entries_[b.entry].label)) == 0;
+    };
+    keys_.Truncate(static_cast<uint32_t>(
+        std::unique(keys_.begin(), keys_.end(), same_label) - keys_.begin()));
+    // Index the sorted keys by the leading bits of their hash.
+    index_bits_ = std::bit_width(keys_.size());
+    const uint32_t buckets = uint32_t{1} << index_bits_;
+    uint32_t* const index = index_.Extend(buckets + 1);
+    uint32_t key = 0;
+    for (uint32_t bucket = 0; bucket < buckets; ++bucket) {
+      while (key < keys_.size() && Bucket(keys_[key].hash) < bucket) ++key;
+      index[bucket] = key;
     }
-    // Batch copy the span
-    if (i > span_start) {
-      result.append(text.data() + span_start, i - span_start);
-    }
-    // Handle backslash
-    if (i < text.size()) {
-      if (i + 1 < text.size() && IsAsciiPunctuation(text[i + 1])) {
-        result += text[i + 1];
-        i += 2;
+    index[buckets] = keys_.size();
+    budget_ = std::max(kMinBudget, source_size);
+  }
+
+  // Finds the definition for a label, given its source text.
+  uint32_t Find(std::string_view label) {
+    if (empty() || IsLabelTooLong(label)) return kNotFound;
+    query_.Clear();
+    AppendNormalizedLabel(label, &query_);
+    if (query_.empty()) return kNotFound;
+    if (map_ != nullptr) return FindInMap();
+    const uint32_t hash = Hash(ViewOf(query_));
+    uint32_t low = index_[Bucket(hash)];
+    uint32_t high = index_[Bucket(hash) + 1];
+    while (low < high) {
+      const uint32_t middle = low + (high - low) / 2;
+      const int order = Compare(keys_[middle], hash, ViewOf(query_));
+      if (order == 0) return Spend(middle) ? middle : kNotFound;
+      if (order < 0) {
+        low = middle + 1;
       } else {
-        result += text[i];
-        ++i;
+        high = middle;
+      }
+    }
+    return kNotFound;
+  }
+
+ private:
+  struct Range {
+    uint32_t begin;
+    uint32_t end;
+  };
+  struct Entry {
+    Range label;
+    Range destination;
+    Range title;
+  };
+  struct Key {
+    uint32_t hash;
+    uint32_t entry;
+  };
+
+  // A short document that uses a long definition many times could produce
+  // output of quadratic size. Like cmark, stop resolving references once they
+  // have produced more text than the document has, or 100 KB.
+  static constexpr uint32_t kMinBudget = 100000;
+
+  // Collapses whitespace, strips it from both ends, and folds case.
+  static void AppendNormalizedLabel(std::string_view label, TextBuffer* out) {
+    const uint32_t start = out->size();
+    const char* p = label.data();
+    const char* const end = p + label.size();
+    bool space = false;
+    while (p < end) {
+      if (Is(*p, kWhitespace)) {
+        space = true;
+        ++p;
+        continue;
+      }
+      if (space && out->size() > start) out->Push(' ');
+      space = false;
+      if (static_cast<uint8_t>(*p) < 0x80) {
+        out->Push(ToLower(*p++));
+        continue;
+      }
+      uint32_t code;
+      uint32_t length = DecodeUtf8(p, end, &code);
+      if (length == 0) {
+        code = kReplacementCharacter;
+        length = 1;
+      }
+      AppendCaseFolded(code, out);
+      p += length;
+    }
+  }
+
+  static uint32_t Hash(std::string_view text) {
+    constexpr uint64_t kMultiplier = 0x9E3779B97F4A7C15;
+    uint64_t hash = text.size();
+    const char* p = text.data();
+    size_t left = text.size();
+    for (; left >= 8; left -= 8, p += 8) {
+      uint64_t word;
+      std::memcpy(&word, p, 8);
+      hash = (hash ^ word) * kMultiplier;
+      hash ^= hash >> 32;
+    }
+    uint64_t word = 0;
+    std::memcpy(&word, p, left);
+    return static_cast<uint32_t>(((hash ^ word) * kMultiplier) >> 32);
+  }
+
+  // Orders keys by hash, then label.
+  int Compare(const Key& key, uint32_t hash, std::string_view label) const {
+    if (key.hash != hash) return key.hash < hash ? -1 : 1;
+    return View(entries_[key.entry].label).compare(label);
+  }
+
+  uint32_t Bucket(uint32_t hash) const { return hash >> (32 - index_bits_); }
+
+  // Looks for `query_` in the map, and copies the result to this table.
+  uint32_t FindInMap() {
+    const auto it = map_->find(std::pmr::string(ViewOf(query_)));
+    if (it == map_->end()) return kNotFound;
+    Entry entry;
+    entry.label.begin = entry.label.end = entry.destination.begin =
+        text_.size();
+    AppendText(it->second.first, &text_);
+    entry.destination.end = entry.title.begin = text_.size();
+    AppendText(it->second.second, &text_);
+    entry.title.end = text_.size();
+    keys_.Push({0, entries_.size()});
+    entries_.Push(entry);
+    return keys_.size() - 1;
+  }
+
+  bool Spend(uint32_t i) {
+    const uint32_t size = Get(i).title.end - Get(i).destination.begin;
+    if (size > budget_) return false;
+    budget_ -= size;
+    return true;
+  }
+
+  const Entry& Get(uint32_t i) const { return entries_[keys_[i].entry]; }
+  std::string_view View(Range range) const {
+    return {text_.data() + range.begin, range.end - range.begin};
+  }
+
+  FlatArray<Entry, 8> entries_;    // In document order.
+  FlatArray<Key, 8> keys_;         // Sorted once frozen.
+  FlatArray<uint32_t, 17> index_;  // First key of each bucket.
+  TextBuffer text_;                // What the entries refer to.
+  TextBuffer query_;               // The normalized label being looked up.
+  const LinkRefMap* map_ = nullptr;
+  int index_bits_ = 0;
+  uint32_t budget_ = 0;
+};
+
+// =============================================================================
+// Block Pass
+// =============================================================================
+
+// A range of source text. If `begin` is greater than `end`, the span stands for
+// `begin - end` spaces instead: what is left of a tab that was used in part as
+// indentation.
+struct Span {
+  uint32_t begin;
+  uint32_t end;
+};
+
+enum class BlockKind : uint8_t {
+  kParagraph,
+  kHeading,
+  kThematicBreak,
+  kIndentedCode,
+  kFencedCode,  // The first span is the info string.
+  kHtml,
+  kQuoteOpen,
+  kQuoteClose,
+  kListOpen,
+  kListClose,
+  kItemOpen,
+  kItemClose,
+};
+
+// An entry of the block tape. Containers have an open and a close record;
+// blocks with content refer to a range of spans.
+struct Block {
+  BlockKind kind;
+  uint8_t level;  // Heading level (1-6) or HTML block type (1-7).
+  char marker;    // List: "-", "+" or "*"; "." or ")" if ordered.
+  bool tight;     // List: not separated by blank lines.
+  uint32_t first_span;
+  uint32_t span_count;
+  uint32_t number;  // List: number of the first item, if ordered.
+};
+static_assert(sizeof(Block) == 16);
+
+inline bool IsOpen(BlockKind kind) {
+  return kind == BlockKind::kQuoteOpen || kind == BlockKind::kListOpen ||
+         kind == BlockKind::kItemOpen;
+}
+
+inline bool IsClose(BlockKind kind) {
+  return kind == BlockKind::kQuoteClose || kind == BlockKind::kListClose ||
+         kind == BlockKind::kItemClose;
+}
+
+inline bool IsOrdered(const Block& list) {
+  return list.marker == '.' || list.marker == ')';
+}
+
+// Finds the ends of lines, a few kilobytes ahead of the block parser. Also
+// checks for bytes that NormalizeSource() has to replace.
+class LineIndex {
+ public:
+  LineIndex(const char* source, uint32_t size) : source_(source), size_(size) {}
+
+  // Moves to the next line. `*end` is the position of its newline, or the end
+  // of the source. Returns false after the last line, or if is_normalized() is
+  // false.
+  MARKUS_ALWAYS_INLINE_ bool Next(uint32_t* begin, uint32_t* end) {
+    if (next_ == count_ && !Refill()) return false;
+    *begin = line_begin_;
+    *end = ends_[next_++];
+    line_begin_ = *end + 1;
+    return true;
+  }
+
+  bool is_normalized() const { return is_normalized_; }
+
+ private:
+  static constexpr uint32_t kCapacity = 1024;
+  static constexpr uint32_t kLookahead = 16 * 1024;
+
+  MARKUS_NOINLINE_ bool Refill() {
+    next_ = count_ = 0;
+    if (is_done_) return false;
+    const uint32_t start = scanned_;
+    while (count_ < kCapacity - 64 &&
+           (count_ == 0 || scanned_ - start < kLookahead)) {
+      if (size_ - scanned_ < 64) return FinishRefill();
+      if (!Scan(source_ + scanned_)) return false;
+    }
+    return true;
+  }
+
+  // Scans the last bytes of the source. The last line may lack a newline.
+  bool FinishRefill() {
+    char tail[64];
+    std::memset(tail, ' ', sizeof(tail));
+    const uint32_t left = size_ - scanned_;
+    if (left != 0) std::memcpy(tail, source_ + scanned_, left);
+    if (!Scan(tail)) return false;
+    is_done_ = true;
+    if (size_ != 0 && source_[size_ - 1] != '\n') ends_[count_++] = size_;
+    return count_ != 0;
+  }
+
+  // Scans 64 bytes, which are the ones at `scanned_`.
+  MARKUS_ALWAYS_INLINE_ bool Scan(const char* p) {
+    const Vec16 v[4] = {Vec16::Load(p), Vec16::Load(p + 16),
+                        Vec16::Load(p + 32), Vec16::Load(p + 48)};
+    const Vec16 bad = v[0].Equals('\r') | v[1].Equals('\r') |
+                      v[2].Equals('\r') | v[3].Equals('\r') | v[0].Equals(0) |
+                      v[1].Equals(0) | v[2].Equals(0) | v[3].Equals(0);
+    if (bad.Mask() != 0) [[unlikely]] {
+      is_normalized_ = false;
+      is_done_ = true;
+      count_ = 0;
+      return false;
+    }
+    uint64_t newlines = Vec16::Mask64(v[0].Equals('\n'), v[1].Equals('\n'),
+                                      v[2].Equals('\n'), v[3].Equals('\n'));
+    for (; newlines != 0; newlines &= newlines - 1) {
+      ends_[count_++] =
+          scanned_ + static_cast<uint32_t>(std::countr_zero(newlines));
+    }
+    scanned_ += 64;
+    return true;
+  }
+
+  const char* source_;
+  uint32_t size_;
+  uint32_t scanned_ = 0;     // Source bytes before this one were scanned.
+  uint32_t line_begin_ = 0;  // Start of the line that Next() returns.
+  uint32_t next_ = 0;
+  uint32_t count_ = 0;
+  bool is_normalized_ = true;
+  bool is_done_ = false;
+  uint32_t ends_[kCapacity];
+};
+
+// Offsets have 32 bits, with some room for arithmetic.
+inline constexpr size_t kMaxSourceSize = UINT32_MAX - (1 << 16);
+
+// A byte order mark is not part of the text.
+inline std::string_view SkipByteOrderMark(std::string_view source) {
+  return source.substr(source.substr(0, 3) == "\xEF\xBB\xBF" ? 3 : 0);
+}
+
+// Appends the source with all line endings changed to "\n" and NUL characters
+// to U+FFFD.
+template <typename String>
+void NormalizeSource(std::string_view source, String* out) {
+  size_t copied = 0;
+  for (size_t i = 0; i < source.size(); ++i) {
+    if (source[i] != '\r' && source[i] != '\0') continue;
+    out->append(source.data() + copied, i - copied);
+    if (source[i] == '\0') {
+      out->append("\xEF\xBF\xBD");
+    } else {
+      out->append("\n");
+      if (i + 1 < source.size() && source[i + 1] == '\n') ++i;
+    }
+    copied = i + 1;
+  }
+  out->append(source.data() + copied, source.size() - copied);
+}
+
+// Names of the tags that begin an HTML block of type 6.
+inline constexpr std::string_view kBlockTags[] = {
+    "address",  "article",    "aside",   "base",     "basefont", "blockquote",
+    "body",     "caption",    "center",  "col",      "colgroup", "dd",
+    "details",  "dialog",     "dir",     "div",      "dl",       "dt",
+    "fieldset", "figcaption", "figure",  "footer",   "form",     "frame",
+    "frameset", "h1",         "h2",      "h3",       "h4",       "h5",
+    "h6",       "head",       "header",  "hr",       "html",     "iframe",
+    "legend",   "li",         "link",    "main",     "menu",     "menuitem",
+    "nav",      "noframes",   "ol",      "optgroup", "option",   "p",
+    "param",    "search",     "section", "summary",  "table",    "tbody",
+    "td",       "tfoot",      "th",      "thead",    "title",    "tr",
+    "track",    "ul"};
+
+// Packs a tag name of up to 10 letters and digits, ignoring case, into an
+// integer. Returns 0 for longer names.
+constexpr uint64_t PackTagName(std::string_view name) {
+  if (name.size() > 10) return 0;
+  uint64_t packed = 0;
+  for (char c : name) {
+    packed = packed << 6 | static_cast<uint64_t>(
+                               c <= '9' ? c - '0' + 27 : ToLower(c) - 'a' + 1);
+  }
+  return packed;
+}
+
+// Hash set of the packed names of kBlockTags, with linear probing.
+inline constexpr std::array<uint64_t, 256> kBlockTagSet = [] {
+  std::array<uint64_t, 256> set{};
+  for (std::string_view name : kBlockTags) {
+    const uint64_t packed = PackTagName(name);
+    size_t i = packed % 251;
+    while (set[i] != 0) i = (i + 1) % set.size();
+    set[i] = packed;
+  }
+  return set;
+}();
+
+constexpr bool IsBlockTag(std::string_view name) {
+  const uint64_t packed = PackTagName(name);
+  if (packed == 0) return false;
+  size_t i = packed % 251;
+  while (kBlockTagSet[i] != 0 && kBlockTagSet[i] != packed) {
+    i = (i + 1) % kBlockTagSet.size();
+  }
+  return kBlockTagSet[i] == packed;
+}
+
+// Parses the block structure of a document into a flat tape.
+//
+// Every line goes through the steps that the CommonMark specification
+// suggests: match the open containers, open new blocks, and treat the rest as
+// text of the innermost block. At any time only one leaf block is open. Its
+// text is recorded as spans of the source, and adjoining lines are merged, so
+// most leaf blocks end up with a single span.
+class BlockPass {
+ public:
+  // Parses `source`, which must stay alive while the results are used. Returns
+  // false if the source has to go through NormalizeSource() first.
+  bool Run(std::string_view source) {
+    if (source.size() > kMaxSourceSize) std::abort();
+    source_ = source.data();
+    size_ = static_cast<uint32_t>(source.size());
+    blocks_.Clear();
+    spans_.Clear();
+    containers_.Clear();
+    references_.Clear();
+    leaf_ = Leaf::kNone;
+    blank_level_ = blank_from_ = kNoBlankLine;
+
+    LineIndex lines(source_, size_);
+    uint32_t begin;
+    uint32_t end;
+    while (lines.Next(&begin, &end)) {
+      // Most lines are the text of a top-level paragraph.
+      if (containers_.empty() && leaf_ <= Leaf::kParagraph && begin < end &&
+          !Is(source_[begin], kBlockStart)) {
+        if (leaf_ == Leaf::kNone) OpenLeaf(Leaf::kParagraph);
+        AddSpan(begin, std::min(end + 1, size_));
+        continue;
+      }
+      ProcessLine(begin, end);
+    }
+    if (!lines.is_normalized()) return false;
+    CloseLeaf();
+    CloseContainers(0);
+    references_.Freeze(size_);
+    return true;
+  }
+
+  const char* source() const { return source_; }
+  uint32_t source_size() const { return size_; }
+  const FlatArray<Block, 64>& blocks() const { return blocks_; }
+  const FlatArray<Span, 64>& spans() const { return spans_; }
+  ReferenceTable& references() { return references_; }
+
+ private:
+  // The kinds of leaf blocks that can stay open from one line to the next.
+  enum class Leaf : uint8_t {
+    kNone,
+    kParagraph,
+    kIndentedCode,
+    kFencedCode,
+    kHtml,
+  };
+
+  struct Container {
+    BlockKind kind;     // kQuoteOpen, kListOpen or kItemOpen.
+    bool has_children;  // For items.
+    uint32_t block;     // Index of the open record.
+    uint32_t indent;    // Item: columns before its content.
+    // Position after the innermost block quote, including this container.
+    uint32_t quote_level;
+  };
+
+  // Reading position in the current line. Indentation is measured in columns,
+  // because a tab extends to the next multiple of four.
+  struct Line {
+    uint32_t pos;          // Next unread byte.
+    uint32_t end;          // End of the line, without the newline.
+    uint32_t column;       // Column of `pos`.
+    uint32_t text;         // First byte after `pos` that is not blank.
+    uint32_t text_column;  // Column of `text`.
+    bool in_tab;           // `pos` is at a tab, but not at its first column.
+
+    uint32_t indent() const { return text_column - column; }
+    bool blank() const { return text == end; }
+  };
+
+  static constexpr uint32_t kNoBlankLine = UINT32_MAX;
+  static constexpr uint32_t kCodeIndent = 4;
+
+  static constexpr uint32_t NextTabStop(uint32_t column) {
+    return (column | 3) + 1;
+  }
+
+  // Sets `text` and `text_column` from `pos` and `column`.
+  MARKUS_ALWAYS_INLINE_ void FindText(Line* line) const {
+    uint32_t pos = line->pos;
+    uint32_t column = line->column;
+    for (; pos < line->end; ++pos) {
+      if (source_[pos] == ' ') {
+        ++column;
+      } else if (source_[pos] == '\t') {
+        column = NextTabStop(column);
+      } else {
+        break;
+      }
+    }
+    line->text = pos;
+    line->text_column = column;
+  }
+
+  // Skips up to `count` columns of indentation.
+  MARKUS_ALWAYS_INLINE_ void SkipColumns(Line* line, uint32_t count) const {
+    const uint32_t target = line->column + count;
+    while (line->column < target && line->pos < line->text) {
+      if (source_[line->pos] == '\t') {
+        const uint32_t next = NextTabStop(line->column);
+        if (next > target) {
+          line->column = target;
+          line->in_tab = true;
+          return;
+        }
+        line->column = next;
+      } else {
+        ++line->column;
+      }
+      ++line->pos;
+      line->in_tab = false;
+    }
+  }
+
+  // Moves past `size` characters of a marker that starts at `text`.
+  void SkipMarker(Line* line, uint32_t size) const {
+    line->pos = line->text + size;
+    line->column = line->text_column + size;
+    line->in_tab = false;
+    FindText(line);
+  }
+
+  void ProcessLine(uint32_t begin, uint32_t end) {
+    Line line = {begin, end, 0, begin, 0, false};
+    FindText(&line);
+    previous_blank_level_ = std::exchange(blank_level_, kNoBlankLine);
+    const uint32_t previous_blank_from =
+        std::exchange(blank_from_, kNoBlankLine);
+
+    // Step 1: match the prefixes of the open containers.
+    const uint32_t depth = containers_.size();
+    uint32_t matched = 0;
+    for (; matched < depth; ++matched) {
+      const Container& container = containers_[matched];
+      if (container.kind == BlockKind::kItemOpen) {
+        if (line.blank()) {
+          if (line.pos == line.end) {
+            // The rest is as blank as it was on the line before: everything
+            // that is still open accepts blank lines.
+            blank_from_ = std::min(blank_from_, matched);
+            if (matched >= previous_blank_from) {
+              matched = depth;
+              break;
+            }
+          }
+          // An item can begin with at most one blank line.
+          if (!container.has_children) break;
+        } else if (line.indent() < container.indent) {
+          break;
+        }
+        SkipColumns(&line, container.indent);
+      } else if (container.kind == BlockKind::kQuoteOpen) {
+        if (!AtQuote(line)) break;
+        SkipQuoteMarker(&line);
+      }
+    }
+    const bool all_matched = matched == depth;
+    if (all_matched && leaf_ > Leaf::kParagraph && ContinueLeaf(&line)) return;
+
+    // Step 2: open new blocks.
+    const bool in_paragraph = leaf_ == Leaf::kParagraph;
+    if (!line.blank() &&
+        (line.indent() >= kCodeIndent || Is(source_[line.text], kBlockStart))) {
+      if (OpenBlocks(&line, matched, in_paragraph,
+                     in_paragraph && all_matched)) {
+        return;
+      }
+    }
+
+    // Step 3: what is left is text, or nothing.
+    if (line.blank()) {
+      CloseLeaf();
+      CloseContainers(matched);
+      NoteBlankLine();
+      return;
+    }
+    if (!in_paragraph) {
+      CloseLeaf();
+      CloseContainers(matched);
+      AddChild();
+      OpenLeaf(Leaf::kParagraph);
+    }
+    AddParagraphLine(line);
+  }
+
+  // Handles a line that belongs to the open code or HTML block. Returns false
+  // if the block ends before this line.
+  bool ContinueLeaf(Line* line) {
+    switch (leaf_) {
+      case Leaf::kFencedCode:
+        if (!line->blank() && line->indent() < kCodeIndent &&
+            source_[line->text] == fence_ && EndsFencedCode(*line)) {
+          CloseLeaf();
+          return true;
+        }
+        SkipColumns(line, fence_indent_);
+        AddLine(*line);
+        return true;
+      case Leaf::kIndentedCode:
+        if (line->blank()) {
+          SkipColumns(line, kCodeIndent);
+          AddLine(*line);
+          NoteBlankLine();
+          return true;
+        }
+        if (line->indent() < kCodeIndent) return false;
+        SkipColumns(line, kCodeIndent);
+        AddLine(*line);
+        KeepCode();
+        return true;
+      case Leaf::kHtml:
+        if (line->blank()) {
+          if (html_type_ >= 6) return false;
+          NoteBlankLine();
+        }
+        AddLine(*line);
+        if (EndsHtml(*line)) CloseLeaf();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // Opens the blocks that start on this line. Returns true if they take up the
+  // whole line, false if the rest is text. `in_paragraph` is true if a
+  // paragraph is open, `at_paragraph` if the line continues its container.
+  bool OpenBlocks(Line* line, uint32_t matched, bool in_paragraph,
+                  bool at_paragraph) {
+    bool opened = false;
+    // Closes what the line did not match, before the first new block.
+    const auto make_room = [&] {
+      if (opened) return;
+      CloseLeaf();
+      CloseContainers(matched);
+      opened = true;
+    };
+    uint32_t no_break_before = 0;
+    for (; !line->blank(); in_paragraph = at_paragraph = false) {
+      if (line->indent() >= kCodeIndent) {
+        if (in_paragraph) return false;
+        make_room();
+        AddChild();
+        OpenLeaf(Leaf::kIndentedCode);
+        SkipColumns(line, kCodeIndent);
+        AddLine(*line);
+        KeepCode();
+        return true;
+      }
+      const uint32_t text = line->text;
+      const char c = source_[text];
+      if (!Is(c, kBlockStart)) break;
+
+      if (c == '>') {
+        make_room();
+        AddChild();
+        OpenContainer(BlockKind::kQuoteOpen, 0, 0);
+        SkipQuoteMarker(line);
+        continue;
+      }
+      if (c == '#') {
+        uint32_t level = 1;
+        while (level < 7 && text + level < line->end &&
+               source_[text + level] == '#') {
+          ++level;
+        }
+        const uint32_t content = text + level;
+        if (level == 7 || (content < line->end && !IsBlank(content))) break;
+        make_room();
+        AddChild();
+        AddHeading(level, content, line->end);
+        return true;
+      }
+      if (c == '`' || c == '~') {
+        uint32_t info = text;
+        while (info < line->end && source_[info] == c) ++info;
+        if (info - text < 3) break;
+        if (c == '`' && Contains(info, line->end, '`')) break;
+        make_room();
+        AddChild();
+        OpenLeaf(Leaf::kFencedCode);
+        fence_ = c;
+        fence_size_ = info - text;
+        fence_indent_ = line->indent();
+        spans_.Push(Trim(info, line->end));
+        return true;
+      }
+      if (c == '<') {
+        const int type = HtmlType(text, line->end, in_paragraph);
+        if (type == 0) break;
+        make_room();
+        AddChild();
+        OpenLeaf(Leaf::kHtml);
+        html_type_ = static_cast<uint8_t>(type);
+        AddLine(*line);
+        if (EndsHtml(*line)) CloseLeaf();
+        return true;
+      }
+      if (at_paragraph && (c == '=' || c == '-')) {
+        uint32_t end = text;
+        while (end < line->end && source_[end] == c) ++end;
+        if (Trim(end, line->end).end == end) {
+          TakeDefinitions();
+          if (spans_.size() > first_span_) {
+            CloseParagraph(BlockKind::kHeading, c == '=' ? 1 : 2);
+            return true;
+          }
+          // The paragraph had nothing but link reference definitions, which
+          // cannot be a heading. The line may still be something else.
+        }
+      }
+      if ((c == '*' || c == '-' || c == '_') && text >= no_break_before) {
+        if (IsThematicBreak(text, line->end, &no_break_before)) {
+          make_room();
+          AddChild();
+          Emit(BlockKind::kThematicBreak, 0, 0, spans_.size());
+          return true;
+        }
+      }
+      // List items.
+      uint32_t number = 0;
+      const uint32_t marker_size = ScanListMarker(text, line->end, &number);
+      if (marker_size == 0) break;
+      if (at_paragraph) {
+        // To interrupt a paragraph, a list must start with 1 and must not
+        // start with a blank line.
+        if (Is(c, kDigit) && number != 1) break;
+        const Span rest = Trim(text + marker_size, line->end);
+        if (rest.begin == rest.end) break;
+      }
+      make_room();
+      const uint32_t marker_indent = line->indent();
+      SkipMarker(line, marker_size);
+      // The content begins after one to four columns; if there are more, they
+      // are the indentation of a code block.
+      const uint32_t gap = line->indent();
+      const uint32_t padding = line->blank() || gap > kCodeIndent ? 1 : gap;
+      SkipColumns(line, padding);
+      OpenItem(source_[text + marker_size - 1], number,
+               marker_indent + marker_size + padding);
+    }
+    if (!opened) return false;
+    if (line->blank()) return true;
+    AddChild();
+    OpenLeaf(Leaf::kParagraph);
+    AddParagraphLine(*line);
+    return true;
+  }
+
+  // --- Containers ------------------------------------------------------------
+
+  bool AtQuote(const Line& line) const {
+    return !line.blank() && line.indent() < kCodeIndent &&
+           source_[line.text] == '>';
+  }
+
+  void SkipQuoteMarker(Line* line) const {
+    SkipMarker(line, 1);
+    SkipColumns(line, 1);
+  }
+
+  void OpenContainer(BlockKind kind, char marker, uint32_t indent) {
+    Container container;
+    container.kind = kind;
+    container.has_children = false;
+    container.block = blocks_.size();
+    container.indent = indent;
+    container.quote_level =
+        kind == BlockKind::kQuoteOpen ? containers_.size() + 1 : QuoteLevel();
+    containers_.Push(container);
+    Emit(kind, 0, marker, spans_.size());
+  }
+
+  uint32_t QuoteLevel() const {
+    return containers_.empty() ? 0 : containers_.back().quote_level;
+  }
+
+  // Closes containers until `count` are left.
+  void CloseContainers(uint32_t count) {
+    while (containers_.size() > count) {
+      const Block& open = blocks_[containers_.back().block];
+      const auto close_kind =
+          static_cast<BlockKind>(static_cast<int>(open.kind) + 1);
+      Emit(close_kind, 0, open.marker, spans_.size());
+      containers_.Pop();
+    }
+  }
+
+  // Prepares the innermost container for a new block that is not a list item.
+  void AddChild() {
+    if (containers_.empty()) return;
+    if (containers_.back().kind == BlockKind::kListOpen) {
+      CloseContainers(containers_.size() - 1);
+      if (containers_.empty()) return;
+    }
+    Container& parent = containers_.back();
+    if (parent.has_children) MarkIfLoose(containers_.size() - 2);
+    parent.has_children = parent.kind == BlockKind::kItemOpen;
+  }
+
+  // Opens a list item, in the innermost list if the marker fits.
+  void OpenItem(char marker, uint32_t number, uint32_t indent) {
+    if (!containers_.empty() &&
+        containers_.back().kind == BlockKind::kListOpen &&
+        blocks_[containers_.back().block].marker == marker) {
+      MarkIfLoose(containers_.size() - 1);
+    } else {
+      AddChild();
+      OpenContainer(BlockKind::kListOpen, marker, 0);
+      blocks_.back().number = number;
+    }
+    OpenContainer(BlockKind::kItemOpen, 0, indent);
+  }
+
+  // Called when something is added to the list at index `list`, or to one of
+  // its items. The list is loose if that comes right after a blank line, unless
+  // the blank line belongs to a block quote inside of the list.
+  void MarkIfLoose(uint32_t list) {
+    if (previous_blank_level_ <= list) {
+      blocks_[containers_[list].block].tight = false;
+    }
+  }
+
+  void NoteBlankLine() { blank_level_ = QuoteLevel(); }
+
+  // --- Leaf blocks -----------------------------------------------------------
+
+  void Emit(BlockKind kind, uint32_t level, char marker, uint32_t first_span) {
+    Block block;
+    block.kind = kind;
+    block.level = static_cast<uint8_t>(level);
+    block.marker = marker;
+    block.tight = true;
+    block.first_span = first_span;
+    block.span_count = spans_.size() - first_span;
+    block.number = 0;
+    blocks_.Push(block);
+  }
+
+  void OpenLeaf(Leaf leaf) {
+    leaf_ = leaf;
+    first_span_ = spans_.size();
+  }
+
+  void CloseLeaf() {
+    switch (leaf_) {
+      case Leaf::kNone:
+        return;
+      case Leaf::kParagraph:
+        TakeDefinitions();
+        CloseParagraph(BlockKind::kParagraph, 0);
+        return;
+      case Leaf::kIndentedCode:
+        // Blank lines at the end are not part of the block.
+        spans_.Truncate(kept_spans_);
+        spans_.back().end = kept_end_;
+        Emit(BlockKind::kIndentedCode, 0, 0, first_span_);
+        break;
+      case Leaf::kFencedCode:
+        Emit(BlockKind::kFencedCode, 0, 0, first_span_);
+        break;
+      case Leaf::kHtml:
+        Emit(BlockKind::kHtml, html_type_, 0, first_span_);
+        break;
+    }
+    leaf_ = Leaf::kNone;
+  }
+
+  // Ends the open paragraph as a block of the given kind, unless nothing is
+  // left of it.
+  void CloseParagraph(BlockKind kind, uint32_t level) {
+    leaf_ = Leaf::kNone;
+    if (spans_.size() == first_span_) return;
+    Span& last = spans_.back();
+    while (IsBlank(last.end - 1) || source_[last.end - 1] == '\n') --last.end;
+    Emit(kind, level, 0, first_span_);
+  }
+
+  void AddHeading(uint32_t level, uint32_t begin, uint32_t end) {
+    Span content = Trim(begin, end);
+    // Remove a closing sequence, if it is separated from the content.
+    uint32_t closing = content.end;
+    while (closing > content.begin && source_[closing - 1] == '#') --closing;
+    if (closing == content.begin) {
+      content.end = content.begin;
+    } else if (closing < content.end && IsBlank(closing - 1)) {
+      content = Trim(content.begin, closing);
+    }
+    const uint32_t first_span = spans_.size();
+    spans_.Push(content);
+    Emit(BlockKind::kHeading, level, 0, first_span);
+  }
+
+  MARKUS_ALWAYS_INLINE_ void AddSpan(uint32_t begin, uint32_t end) {
+    if (spans_.size() > first_span_ && spans_.back().end == begin) {
+      spans_.back().end = end;
+    } else {
+      spans_.Push({begin, end});
+    }
+  }
+
+  void AddParagraphLine(const Line& line) {
+    AddSpan(line.text, std::min(line.end + 1, size_));
+  }
+
+  // Adds the rest of a line of code or HTML, with all remaining indentation.
+  void AddLine(const Line& line) {
+    uint32_t begin = line.pos;
+    if (line.in_tab) {
+      spans_.Push({NextTabStop(line.column) - line.column, 0});
+      ++begin;
+    }
+    AddSpan(begin, std::min(line.end + 1, size_));
+  }
+
+  // Remembers the end of the last line of indented code that is not blank.
+  void KeepCode() {
+    kept_spans_ = spans_.size();
+    kept_end_ = spans_.back().end;
+  }
+
+  // Moves link reference definitions from the start of the open paragraph to
+  // the reference table.
+  void TakeDefinitions() {
+    if (spans_.size() == first_span_ ||
+        source_[spans_[first_span_].begin] != '[') {
+      return;
+    }
+    std::string_view text = {
+        source_ + spans_[first_span_].begin,
+        spans_[first_span_].end - spans_[first_span_].begin};
+    if (spans_.size() > first_span_ + 1) {
+      gathered_.Clear();
+      for (uint32_t i = first_span_; i < spans_.size(); ++i) {
+        AppendText({source_ + spans_[i].begin, spans_[i].end - spans_[i].begin},
+                   &gathered_);
+      }
+      text = ViewOf(gathered_);
+    }
+    uint32_t used = 0;
+    while (used < text.size() && text[used] == '[') {
+      const uint32_t size = ParseDefinition(text.substr(used));
+      if (size == 0) break;
+      used += size;
+    }
+    // Drop the definitions from the spans.
+    while (used > 0) {
+      Span& first = spans_[first_span_];
+      const uint32_t size = first.end - first.begin;
+      if (used < size) {
+        first.begin += used;
+        return;
+      }
+      used -= size;
+      ++first_span_;
+    }
+  }
+
+  // Parses the link reference definition at the start of `text`. Returns its
+  // size, including the line ending, or 0 if there is none.
+  uint32_t ParseDefinition(std::string_view text) {
+    const char* const begin = text.data();
+    const char* const end = begin + text.size();
+    const char* const label_end = ScanLabel(begin + 1, end);
+    if (label_end == nullptr || end - label_end < 2 || label_end[1] != ':') {
+      return 0;
+    }
+    const std::string_view label = TextBetween(begin + 1, label_end);
+    if (SkipWhitespace(begin + 1, label_end) == label_end ||
+        IsLabelTooLong(label)) {
+      return 0;
+    }
+    std::string_view destination;
+    const char* const destination_end =
+        ScanDestination(SkipToNextToken(label_end + 2, end), end, &destination);
+    if (destination_end == nullptr) return 0;
+
+    // Nothing else may follow the title, or the destination if there is none.
+    const auto line_end = [end](const char* p) -> const char* {
+      if (p != nullptr) p = SkipBlanks(p, end);
+      return p != nullptr && (p == end || *p == '\n') ? p : nullptr;
+    };
+    std::string_view title;
+    const char* p = SkipToNextToken(destination_end, end);
+    p = p == destination_end ? nullptr : line_end(ScanTitle(p, end, &title));
+    if (p == nullptr) {
+      title = {};
+      p = line_end(destination_end);
+      if (p == nullptr) return 0;
+    }
+    references_.Add(label, destination, title);
+    return static_cast<uint32_t>(p - begin) + (p < end ? 1 : 0);
+  }
+
+  // --- Recognizing block starts and ends -------------------------------------
+
+  bool IsBlank(uint32_t pos) const { return Is(source_[pos], kBlank); }
+
+  bool Contains(uint32_t begin, uint32_t end, char c) const {
+    return begin < end &&
+           std::memchr(source_ + begin, c, end - begin) != nullptr;
+  }
+
+  // Shortens a range to exclude blanks at both ends.
+  Span Trim(uint32_t begin, uint32_t end) const {
+    while (begin < end && IsBlank(end - 1)) --end;
+    while (begin < end && IsBlank(begin)) ++begin;
+    return {begin, end};
+  }
+
+  bool EndsFencedCode(const Line& line) const {
+    uint32_t end = line.text;
+    while (end < line.end && source_[end] == fence_) ++end;
+    return end - line.text >= fence_size_ && Trim(end, line.end).end == end;
+  }
+
+  // Checks for a thematic break. If there is none, sets `*no_break_before` to
+  // the position up to which there cannot be one on this line.
+  bool IsThematicBreak(uint32_t begin, uint32_t end,
+                       uint32_t* no_break_before) const {
+    uint32_t count = 0;
+    for (uint32_t pos = begin; pos < end; ++pos) {
+      if (source_[pos] == source_[begin]) {
+        ++count;
+      } else if (!IsBlank(pos)) {
+        *no_break_before = pos;
+        return false;
+      }
+    }
+    return count >= 3;
+  }
+
+  // Returns the size of the list marker at `pos`, or 0 if there is none.
+  uint32_t ScanListMarker(uint32_t pos, uint32_t end, uint32_t* number) const {
+    constexpr uint32_t kMaxDigits = 9;
+    uint32_t size = 0;
+    while (pos + size < end && size < kMaxDigits &&
+           Is(source_[pos + size], kDigit)) {
+      *number =
+          *number * 10 + static_cast<uint32_t>(source_[pos + size++] - '0');
+    }
+    if (pos + size == end) return 0;
+    const char c = source_[pos + size++];
+    const bool is_marker =
+        size == 1 ? c == '-' || c == '+' || c == '*' : c == '.' || c == ')';
+    if (!is_marker) return 0;
+    return pos + size == end || IsBlank(pos + size) ? size : 0;
+  }
+
+  // Returns the type of the HTML block that starts at `pos`, or 0.
+  int HtmlType(uint32_t pos, uint32_t end, bool in_paragraph) const {
+    const char* const line_end = source_ + end;
+    const char* p = source_ + pos + 1;  // After the "<".
+    if (p == line_end) return 0;
+    const std::string_view rest = TextBetween(p, line_end);
+    if (*p == '?') return 3;
+    if (*p == '!') {
+      if (rest.substr(0, 3) == "!--") return 2;
+      if (rest.substr(0, 8) == "![CDATA[") return 5;
+      return rest.size() > 1 && Is(rest[1], kLetter) ? 4 : 0;
+    }
+    const bool closing = *p == '/';
+    if (closing) ++p;
+    const char* const name = p;
+    while (p < line_end && Is(*p, kLetter | kDigit)) ++p;
+    if (p == name) return 0;
+    if (p == line_end || Is(*p, kWhitespace) || *p == '>' ||
+        (*p == '/' && p + 1 < line_end && p[1] == '>')) {
+      const std::string_view tag = TextBetween(name, p);
+      const bool has_slash = p < line_end && *p == '/';
+      if (!closing && !has_slash && IsRawTextTag(tag)) return 1;
+      if (IsBlockTag(tag)) return 6;
+    }
+    // Any other tag, if it is complete and alone on its line.
+    if (in_paragraph) return 0;
+    p = ScanTag(source_ + pos + 1, line_end);
+    return p != nullptr && SkipBlanks(p, line_end) == line_end ? 7 : 0;
+  }
+
+  // Tags whose content is not Markdown, up to the closing tag.
+  static bool IsRawTextTag(std::string_view name) {
+    constexpr uint64_t kScript = PackTagName("script");
+    constexpr uint64_t kPre = PackTagName("pre");
+    constexpr uint64_t kStyle = PackTagName("style");
+    constexpr uint64_t kTextArea = PackTagName("textarea");
+    const uint64_t packed = PackTagName(name);
+    return packed == kScript || packed == kPre || packed == kStyle ||
+           packed == kTextArea;
+  }
+
+  // Checks if the line has what ends an HTML block of type 1-5.
+  bool EndsHtml(const Line& line) const {
+    std::string_view text = {source_ + line.text, line.end - line.text};
+    switch (html_type_) {
+      case 1:
+        for (size_t i = text.find("</"); i != text.npos;
+             i = text.find("</", i + 2)) {
+          size_t end = i + 2;
+          while (end < text.size() && Is(text[end], kLetter)) ++end;
+          if (end < text.size() && text[end] == '>' &&
+              IsRawTextTag(text.substr(i + 2, end - i - 2))) {
+            return true;
+          }
+        }
+        return false;
+      case 2:
+        return text.find("-->") != text.npos;
+      case 3:
+        return text.find("?>") != text.npos;
+      case 4:
+        return text.find('>') != text.npos;
+      case 5:
+        return text.find("]]>") != text.npos;
+      default:
+        return false;
+    }
+  }
+
+  const char* source_ = nullptr;
+  uint32_t size_ = 0;
+
+  // Output.
+  FlatArray<Block, 64> blocks_;
+  FlatArray<Span, 64> spans_;
+  ReferenceTable references_;
+
+  FlatArray<Container, 32> containers_;  // Open containers, outermost first.
+
+  // The open leaf block.
+  Leaf leaf_ = Leaf::kNone;
+  uint32_t first_span_ = 0;
+  uint8_t html_type_ = 0;
+  char fence_ = 0;
+  uint32_t fence_size_ = 0;
+  uint32_t fence_indent_ = 0;
+  uint32_t kept_spans_ = 0;
+  uint32_t kept_end_ = 0;
+
+  // If the last line was blank: the number of containers up to and including
+  // the innermost block quote that it matched. The blank line separates blocks
+  // in deeper containers only. Otherwise kNoBlankLine.
+  uint32_t blank_level_ = kNoBlankLine;
+  uint32_t previous_blank_level_ = kNoBlankLine;  // The same, one line before.
+  // Containers from this index on matched the last line because it was blank.
+  uint32_t blank_from_ = kNoBlankLine;
+
+  TextBuffer gathered_;
+};
+
+// =============================================================================
+// Inline Pass
+// =============================================================================
+
+enum class MarkKind : uint8_t {
+  // Marks that stand for a fixed string in HTML; see kMarkHtml.
+  kNone,       // Nothing: a delimiter that turned out to be plain text.
+  kBackslash,  // The backslash of an escape; the next character is plain.
+  kRawHtml,    // Raw HTML that begins here and ends at `value`.
+  kQuote,      // A character that HTML has to escape, whatever its source.
+  kAmpersand,
+  kLess,
+  kGreater,
+  kSoftBreak,  // Only where spaces have to be removed. All others are plain.
+  kHardBreak,
+  kEmphasisOpen,
+  kEmphasisClose,
+  kStrongOpen,
+  kStrongClose,
+  kLinkClose,
+  // Marks that need more work.
+  kLinkOpen,    // `value` is an index into links().
+  kImageOpen,   // `value` is an index into links().
+  kImageClose,  // `value` is the same as in the matching kImageOpen.
+  kCode,        // `value` is the size of the content's border.
+  kEntity,      // `value` is Entity::value.
+  kUrlAutolink,
+  kEmailAutolink,
+};
+
+// An entry of the mark tape: what to do with the source text from `begin` to
+// `end`. Marks are in source order and do not overlap. Text between marks is
+// plain and does not need escaping.
+struct Mark {
+  uint32_t begin;
+  uint32_t end;
+  uint32_t value;
+  MarkKind kind;
+};
+static_assert(sizeof(Mark) == 16);
+
+// The target of a link or image: either an entry of the reference table, or
+// the text of its parts, which still has escapes in it.
+struct LinkTarget {
+  uint32_t reference;  // ReferenceTable::kNotFound if it is an inline link.
+  Span destination;
+  Span title;
+};
+
+// Scans a URL autolink and its closing bracket. `p` is after the "<".
+inline const char* ScanUrlAutolink(const char* p, const char* end) {
+  const char* const scheme = p;
+  if (!Is(*p, kLetter)) return nullptr;
+  while (p < end && Is(*p, kScheme)) ++p;
+  if (p == end || *p != ':' || p - scheme < 2 || p - scheme > 32) {
+    return nullptr;
+  }
+  for (++p; p < end && static_cast<uint8_t>(*p) > ' ' && *p != '<'; ++p) {
+    if (*p == '>') return p + 1;
+  }
+  return nullptr;
+}
+
+// Scans an email autolink and its closing bracket. `p` is after the "<".
+inline const char* ScanEmailAutolink(const char* p, const char* end) {
+  const char* const name = p;
+  while (p < end && Is(*p, kEmail)) ++p;
+  if (p == name || p == end || *p != '@') return nullptr;
+  do {
+    const char* const label = ++p;
+    while (p < end && Is(*p, kTagName)) ++p;
+    if (p == label || p - label > 63 || *label == '-' || p[-1] == '-') {
+      return nullptr;
+    }
+  } while (p < end && *p == '.');
+  return p < end && *p == '>' ? p + 1 : nullptr;
+}
+
+// Parses the inline structure of one block of text into a flat tape of marks.
+//
+// Characters that could open something get a mark of kind kNone right away.
+// When the matching closer is found the marks are changed in place, so nothing
+// is ever inserted or moved, whatever the nesting.
+class InlinePass {
+ public:
+  explicit InlinePass(ReferenceTable* references) : references_(references) {}
+
+  // Parses `size` bytes at `text`. The text must not begin or end with
+  // whitespace. text[-1] and kPadding bytes after the end must be readable.
+  void Run(const char* text, uint32_t size) {
+    text_ = text;
+    size_ = size;
+    marks_.Clear();
+    links_.Clear();
+    delimiters_.Clear();
+    brackets_.Clear();
+    inactive_brackets_ = 0;
+    failures_ = 0;
+    knows_last_ticks_ = false;
+
+    // `window` is the position of 64 classified bytes, `bits` marks the special
+    // ones that were not handled yet. Text before `resume` belongs to what was
+    // parsed last.
+    uint32_t window = 0;
+    uint32_t resume = 0;
+    uint64_t bits = InlineSpecials64(text);
+    while (true) {
+      while (bits == 0) {
+        window += 64;
+        if (window >= size) return ResolveEmphasis(0);
+        bits = InlineSpecials64(text + window);
+      }
+      const uint32_t pos =
+          window + static_cast<uint32_t>(std::countr_zero(bits));
+      if (pos >= size) return ResolveEmphasis(0);
+      bits &= bits - 1;
+
+      uint32_t next = pos + 1;
+      switch (text[pos]) {
+        case '"':
+          Add(MarkKind::kQuote, pos, next);
+          continue;
+        case '>':
+          Add(MarkKind::kGreater, pos, next);
+          continue;
+        case '&':
+          next = ParseAmpersand(pos);
+          break;
+        case '<':
+          next = ParseAngle(pos);
+          break;
+        case '\\':
+          next = ParseBackslash(pos);
+          break;
+        case '`':
+          next = ParseCode(pos);
+          break;
+        case '*':
+        case '_':
+          next = ParseDelimiters(pos);
+          break;
+        case '[':
+          OpenBracket(pos, pos > resume && text[pos - 1] == '!');
+          continue;
+        case ']':
+          next = CloseBracket(pos);
+          break;
+        case '\n':
+          AddLineBreak(pos, resume);
+          continue;
+        default:
+          continue;
+      }
+      if (next == pos + 1) continue;
+      resume = next;
+      if (next - window < 64) {
+        bits &= ~uint64_t{0} << (next - window);
+      } else {
+        window = next;
+        bits = next < size ? InlineSpecials64(text + next) : 0;
       }
     }
   }
 
-  return result;
+  const FlatArray<Mark, 128>& marks() const { return marks_; }
+  const FlatArray<LinkTarget, 8>& links() const { return links_; }
+
+ private:
+  // A run of "*" or "_" that may open or close emphasis.
+  struct Delimiters {
+    uint32_t length;  // Size of the whole run.
+    uint32_t left;    // Characters that are not used yet.
+    uint32_t mark;    // The mark of the first one of them. Others follow.
+    char character;
+    bool can_open;
+    bool can_close;
+  };
+
+  // A "[" or "![" that may begin a link or image.
+  struct Bracket {
+    uint32_t mark;
+    uint32_t text;        // Position after the bracket.
+    uint32_t delimiters;  // Number of delimiter runs before the bracket.
+    bool is_image;
+    bool has_bracket_inside;
+  };
+
+  void Add(MarkKind kind, uint32_t begin, uint32_t end, uint32_t value = 0) {
+    marks_.Push({begin, end, value, kind});
+  }
+
+  const char* At(uint32_t pos) const { return text_ + pos; }
+  const char* End() const { return text_ + size_; }
+  uint32_t PositionOf(const char* p) const {
+    return static_cast<uint32_t>(p - text_);
+  }
+  Span SpanOf(std::string_view part) const {
+    return {PositionOf(part.data()), PositionOf(part.data() + part.size())};
+  }
+
+  // The Parse functions handle the special character at `pos`. They return the
+  // position after everything that they consumed.
+
+  uint32_t ParseBackslash(uint32_t pos) {
+    if (pos + 1 == size_) return pos + 1;
+    const char c = text_[pos + 1];
+    if (c == '\n') {
+      Add(MarkKind::kHardBreak, pos, pos + 2);
+      return pos + 2;
+    }
+    if (!Is(c, kPunctuation)) return pos + 1;
+    const MarkKind escape = EscapeKind(c);
+    Add(escape == MarkKind::kNone ? MarkKind::kBackslash : escape, pos,
+        escape == MarkKind::kNone ? pos + 1 : pos + 2);
+    return pos + 2;
+  }
+
+  uint32_t ParseAmpersand(uint32_t pos) {
+    const Entity entity = ParseEntity(At(pos), End());
+    if (entity.length == 0) {
+      Add(MarkKind::kAmpersand, pos, pos + 1);
+      return pos + 1;
+    }
+    char buffer[4];
+    const std::string_view text = DecodeEntity(entity.value, buffer);
+    MarkKind kind = text.size() == 1 ? EscapeKind(text[0]) : MarkKind::kNone;
+    if (kind == MarkKind::kNone) kind = MarkKind::kEntity;
+    Add(kind, pos, pos + entity.length, entity.value);
+    return pos + entity.length;
+  }
+
+  static MarkKind EscapeKind(char c) {
+    switch (c) {
+      case '"':
+        return MarkKind::kQuote;
+      case '&':
+        return MarkKind::kAmpersand;
+      case '<':
+        return MarkKind::kLess;
+      case '>':
+        return MarkKind::kGreater;
+      default:
+        return MarkKind::kNone;
+    }
+  }
+
+  // Handles a newline after a space. `floor` is where the plain text before it
+  // begins.
+  void AddLineBreak(uint32_t pos, uint32_t floor) {
+    uint32_t begin = pos;
+    while (begin > floor && text_[begin - 1] == ' ') --begin;
+    Add(pos - begin >= 2 ? MarkKind::kHardBreak : MarkKind::kSoftBreak, begin,
+        pos + 1);
+  }
+
+  uint32_t ParseCode(uint32_t pos) {
+    uint32_t content = pos + 1;
+    while (content < size_ && text_[content] == '`') ++content;
+    const uint32_t ticks = content - pos;
+    const uint32_t end = FindClosingTicks(content, ticks);
+    if (end == 0) return content;
+    // If there is a space at both ends of the content, it is removed, unless
+    // there is nothing else.
+    const auto is_space = [this](uint32_t i) {
+      return text_[i] == ' ' || text_[i] == '\n';
+    };
+    uint32_t border = ticks;
+    if (is_space(content) && is_space(end - ticks - 1)) {
+      uint32_t i = content;
+      while (i < end - ticks && is_space(i)) ++i;
+      if (i < end - ticks) ++border;
+    }
+    Add(MarkKind::kCode, pos, end, border);
+    return end;
+  }
+
+  // Finds a run of exactly `ticks` backticks at or after `begin`. Returns its
+  // end, or 0 if there is none.
+  uint32_t FindClosingTicks(uint32_t begin, uint32_t ticks) {
+    if (ticks > kMaxTicks) return 0;
+    if (knows_last_ticks_ && last_ticks_[ticks] < begin) return 0;
+    uint32_t run = begin;
+    for (uint32_t end; (end = NextTicks(&run)) != 0; run = end) {
+      if (end - run == ticks) return end;
+    }
+    if (!knows_last_ticks_) {
+      // Remember where the last run of each size is, so that text without a
+      // match is not searched again and again.
+      knows_last_ticks_ = true;
+      last_ticks_.fill(0);
+      run = begin;
+      for (uint32_t end; (end = NextTicks(&run)) != 0; run = end) {
+        if (end - run <= kMaxTicks) last_ticks_[end - run] = run;
+      }
+    }
+    return 0;
+  }
+
+  // Moves `*run` to the next run of backticks. Returns its end, or 0.
+  uint32_t NextTicks(uint32_t* run) const {
+    for (uint32_t pos = *run; pos < size_; pos += 16) {
+      const uint32_t mask = Vec16::Load(At(pos)).Equals('`').Mask();
+      if (mask == 0) continue;
+      pos += static_cast<uint32_t>(std::countr_zero(mask));
+      if (pos >= size_) return 0;
+      *run = pos;
+      while (pos < size_ && text_[pos] == '`') ++pos;
+      return pos;
+    }
+    return 0;
+  }
+
+  uint32_t ParseAngle(uint32_t pos) {
+    const char* const p = At(pos + 1);
+    const char* const end = End();
+    if (p < end) {
+      const bool is_markup = *p == '!' || *p == '?';
+      const char* match = is_markup ? ScanMarkup(p) : ScanTag(p, end);
+      if (match != nullptr) {
+        Add(MarkKind::kRawHtml, pos, pos, PositionOf(match));
+        return PositionOf(match);
+      }
+      if ((match = ScanUrlAutolink(p, end)) != nullptr) {
+        Add(MarkKind::kUrlAutolink, pos, PositionOf(match));
+        return PositionOf(match);
+      }
+      if ((match = ScanEmailAutolink(p, end)) != nullptr) {
+        Add(MarkKind::kEmailAutolink, pos, PositionOf(match));
+        return PositionOf(match);
+      }
+    }
+    Add(MarkKind::kLess, pos, pos + 1);
+    return pos + 1;
+  }
+
+  // Scans a comment, processing instruction, declaration or CDATA section. `p`
+  // is after the "<".
+  const char* ScanMarkup(const char* p) {
+    const std::string_view rest = TextBetween(p, End());
+    if (rest[0] == '?') return FindEnd(p + 1, "?>", kNoInstructionEnd);
+    if (rest.starts_with("!--")) {
+      if (rest.substr(3).starts_with(">")) return p + 4;
+      if (rest.substr(3).starts_with("->")) return p + 5;
+      return FindEnd(p + 3, "-->", kNoCommentEnd);
+    }
+    if (rest.starts_with("![CDATA[")) return FindEnd(p + 8, "]]>", kNoCdataEnd);
+    if (rest.size() > 1 && Is(rest[1], kLetter)) {
+      return FindEnd(p + 2, ">", kNoDeclarationEnd);
+    }
+    return nullptr;
+  }
+
+  // Finds the text that ends a construct. If there is none, sets `failure` to
+  // avoid searching the same text again.
+  const char* FindEnd(const char* p, std::string_view terminator,
+                      uint32_t failure) {
+    if ((failures_ & failure) != 0) return nullptr;
+    const std::string_view text = TextBetween(p, End());
+    const size_t i = text.find(terminator);
+    if (i == text.npos) {
+      failures_ |= failure;
+      return nullptr;
+    }
+    return p + i + terminator.size();
+  }
+
+  // --- Emphasis --------------------------------------------------------------
+
+  uint32_t ParseDelimiters(uint32_t pos) {
+    const char c = text_[pos];
+    uint32_t end = pos + 1;
+    while (end < size_ && text_[end] == c) ++end;
+    const uint8_t rules =
+        kDelimiterRules[c == '_'][FlankBefore(pos)][FlankAfter(end)];
+    // A run that can only close needs something before it that can open.
+    if (rules == 0 || (rules == kCanClose && delimiters_.empty())) return end;
+    Delimiters run;
+    run.mark = marks_.size();
+    run.length = run.left = end - pos;
+    run.character = c;
+    run.can_open = (rules & kCanOpen) != 0;
+    run.can_close = (rules & kCanClose) != 0;
+    delimiters_.Push(run);
+    for (uint32_t i = pos; i < end; ++i) Add(MarkKind::kNone, i, i);
+    return end;
+  }
+
+  // What is next to a run of delimiters, as far as the rules are concerned.
+  enum Flank : uint8_t { kSpace, kSymbol, kWord, kNotAscii };
+
+  static constexpr std::array<uint8_t, 256> kFlanks = [] {
+    std::array<uint8_t, 256> flanks{};
+    for (int c = 0; c < 256; ++c) flanks[c] = c < 0x80 ? kWord : kNotAscii;
+    for (char c : std::string_view(" \t\n\f\r")) flanks[c] = kSpace;
+    for (int c = 0; c < 128; ++c) {
+      if ((kCharClasses[c] & kPunctuation) != 0) flanks[c] = kSymbol;
+    }
+    return flanks;
+  }();
+
+  uint8_t FlankBefore(uint32_t pos) const {
+    if (pos == 0) return kSpace;
+    const uint8_t flank = kFlanks[static_cast<uint8_t>(text_[--pos])];
+    if (flank != kNotAscii) return flank;
+    for (int i = 0; i < 3 && pos > 0 && (text_[pos] & 0xC0) == 0x80; ++i) --pos;
+    return UnicodeFlank(pos);
+  }
+
+  uint8_t FlankAfter(uint32_t pos) const {
+    if (pos == size_) return kSpace;
+    const uint8_t flank = kFlanks[static_cast<uint8_t>(text_[pos])];
+    return flank != kNotAscii ? flank : UnicodeFlank(pos);
+  }
+
+  uint8_t UnicodeFlank(uint32_t pos) const {
+    uint32_t code;
+    if (DecodeUtf8(At(pos), End(), &code) == 0) return kWord;
+    if (IsUnicodeWhitespace(code)) return kSpace;
+    return IsUnicodePunctuation(code) ? kSymbol : kWord;
+  }
+
+  static constexpr uint8_t kCanOpen = 1;
+  static constexpr uint8_t kCanClose = 2;
+
+  // What a run may do, by its character ("*" or "_") and what is around it.
+  using DelimiterRules = std::array<std::array<std::array<uint8_t, 3>, 3>, 2>;
+  static constexpr DelimiterRules kDelimiterRules = [] {
+    DelimiterRules rules{};
+    for (int before = 0; before < 3; ++before) {
+      for (int after = 0; after < 3; ++after) {
+        const bool left_flanking =
+            after != kSpace && (after != kSymbol || before != kWord);
+        const bool right_flanking =
+            before != kSpace && (before != kSymbol || after != kWord);
+        rules[0][before][after] = static_cast<uint8_t>(
+            (left_flanking ? kCanOpen : 0) | (right_flanking ? kCanClose : 0));
+        rules[1][before][after] = static_cast<uint8_t>(
+            (left_flanking && (!right_flanking || before == kSymbol) ? kCanOpen
+                                                                     : 0) |
+            (right_flanking && (!left_flanking || after == kSymbol) ? kCanClose
+                                                                    : 0));
+      }
+    }
+    return rules;
+  }();
+
+  // Matches the delimiter runs from index `bottom` on and removes them.
+  void ResolveEmphasis(uint32_t bottom) {
+    if (delimiters_.size() == bottom) return;
+    // Runs that may still open something, innermost last.
+    openers_.Clear();
+    // If no opener was found for some kind of closer, the runs before it need
+    // not be searched again. This keeps the total work linear.
+    std::array<uint32_t, 12> floors;
+    floors.fill(bottom);
+    for (uint32_t i = bottom; i < delimiters_.size(); ++i) {
+      Delimiters& closer = delimiters_[i];
+      if (closer.can_close) {
+        uint32_t& floor = floors[(closer.character == '_' ? 6 : 0) +
+                                 (closer.can_open ? 3 : 0) + closer.length % 3];
+        while (closer.left > 0) {
+          uint32_t count = openers_.size();
+          while (count > 0 && openers_[count - 1] >= floor &&
+                 !CanMatch(delimiters_[openers_[count - 1]], closer)) {
+            --count;
+          }
+          if (count == 0 || openers_[count - 1] < floor) {
+            floor = i;
+            break;
+          }
+          Delimiters& opener = delimiters_[openers_[count - 1]];
+          const uint32_t used = opener.left >= 2 && closer.left >= 2 ? 2 : 1;
+          // Both runs are used up from the inside.
+          opener.left -= used;
+          UseDelimiters(opener.mark + opener.left, used,
+                        MarkKind::kEmphasisOpen, MarkKind::kStrongOpen);
+          UseDelimiters(closer.mark, used, MarkKind::kEmphasisClose,
+                        MarkKind::kStrongClose);
+          closer.left -= used;
+          closer.mark += used;
+          openers_.Truncate(opener.left > 0 ? count : count - 1);
+        }
+      }
+      if (closer.can_open && closer.left > 0) openers_.Push(i);
+    }
+    delimiters_.Truncate(bottom);
+  }
+
+  static bool CanMatch(const Delimiters& opener, const Delimiters& closer) {
+    if (opener.character != closer.character) return false;
+    // The "rule of three" of the specification.
+    return (!opener.can_close && !closer.can_open) || closer.length % 3 == 0 ||
+           (opener.length + closer.length) % 3 != 0;
+  }
+
+  // Turns the marks of one or two delimiters into a tag.
+  void UseDelimiters(uint32_t mark, uint32_t used, MarkKind emphasis,
+                     MarkKind strong) {
+    Mark& first = marks_[mark];
+    first.kind = used == 2 ? strong : emphasis;
+    first.end = first.begin + used;
+    if (used == 2) marks_[mark + 1].begin = marks_[mark + 1].end = first.end;
+  }
+
+  // --- Links and images ------------------------------------------------------
+
+  void OpenBracket(uint32_t pos, bool is_image) {
+    if (!brackets_.empty()) brackets_.back().has_bracket_inside = true;
+    Bracket bracket;
+    bracket.mark = marks_.size();
+    bracket.text = pos + 1;
+    bracket.delimiters = delimiters_.size();
+    bracket.is_image = is_image;
+    bracket.has_bracket_inside = false;
+    brackets_.Push(bracket);
+    const uint32_t begin = is_image ? pos - 1 : pos;
+    Add(MarkKind::kNone, begin, begin);
+  }
+
+  uint32_t CloseBracket(uint32_t pos) {
+    if (brackets_.empty()) return pos + 1;
+    const Bracket opener = brackets_.back();
+    brackets_.Pop();
+    // Links cannot contain links: once there is one, the brackets around it can
+    // only be images.
+    const bool is_inactive = brackets_.size() < inactive_brackets_;
+    inactive_brackets_ = std::min(inactive_brackets_, brackets_.size());
+    if (is_inactive && !opener.is_image) return pos + 1;
+
+    LinkTarget target;
+    uint32_t end = 0;
+    if (pos + 1 < size_ && text_[pos + 1] == '(') {
+      end = ParseInlineTarget(pos + 2, &target);
+    }
+    if (end == 0 && !references_->empty()) {
+      end = ParseReference(opener, pos, &target);
+    }
+    if (end == 0) return pos + 1;
+
+    Mark& open = marks_[opener.mark];
+    open.kind = opener.is_image ? MarkKind::kImageOpen : MarkKind::kLinkOpen;
+    open.end = opener.text;
+    open.value = links_.size();
+    ResolveEmphasis(opener.delimiters);
+    Add(opener.is_image ? MarkKind::kImageClose : MarkKind::kLinkClose, pos,
+        end, links_.size());
+    links_.Push(target);
+    if (!opener.is_image) inactive_brackets_ = brackets_.size();
+    return end;
+  }
+
+  // Parses a destination and title in parentheses; `pos` is after the opening
+  // one. Returns the end, or 0.
+  uint32_t ParseInlineTarget(uint32_t pos, LinkTarget* target) const {
+    const char* const end = End();
+    std::string_view destination;
+    std::string_view title = TextBetween(end, end);
+    const char* p =
+        ScanDestination(SkipWhitespace(At(pos), end), end, &destination);
+    if (p == nullptr) return 0;
+    const char* const title_begin = SkipWhitespace(p, end);
+    if (title_begin != p) {
+      p = ScanTitle(title_begin, end, &title);
+      p = SkipWhitespace(p != nullptr ? p : title_begin, end);
+    }
+    if (p == end || *p != ')') return 0;
+    target->reference = ReferenceTable::kNotFound;
+    target->destination = SpanOf(destination);
+    target->title = SpanOf(title);
+    return PositionOf(p + 1);
+  }
+
+  // Looks up the label after the closing bracket at `pos`, or the link text if
+  // there is none. Returns the end of the link, or 0.
+  uint32_t ParseReference(const Bracket& opener, uint32_t pos,
+                          LinkTarget* target) {
+    const char* const end = End();
+    std::string_view label = TextBetween(At(opener.text), At(pos));
+    const char* p = At(pos + 1);
+    bool has_label = false;
+    if (p < end && *p == '[') {
+      const char* const label_end = ScanLabel(p + 1, end);
+      if (label_end != nullptr) {
+        if (label_end != p + 1) {
+          label = TextBetween(p + 1, label_end);
+          has_label = true;
+        }
+        p = label_end + 1;
+      }
+    }
+    // Labels cannot contain brackets.
+    if (!has_label && opener.has_bracket_inside) return 0;
+    target->reference = references_->Find(label);
+    return target->reference != ReferenceTable::kNotFound ? PositionOf(p) : 0;
+  }
+
+  static constexpr uint32_t kMaxTicks = 1000;
+
+  // Bits of `failures_`.
+  static constexpr uint32_t kNoCommentEnd = 1 << 0;
+  static constexpr uint32_t kNoInstructionEnd = 1 << 1;
+  static constexpr uint32_t kNoDeclarationEnd = 1 << 2;
+  static constexpr uint32_t kNoCdataEnd = 1 << 3;
+
+  ReferenceTable* references_;
+  const char* text_ = nullptr;
+  uint32_t size_ = 0;
+
+  // Output.
+  FlatArray<Mark, 128> marks_;
+  FlatArray<LinkTarget, 8> links_;
+
+  FlatArray<Delimiters, 32> delimiters_;  // Runs that are not resolved yet.
+  FlatArray<uint32_t, 32> openers_;       // Used by ResolveEmphasis().
+  FlatArray<Bracket, 32> brackets_;       // Open brackets, innermost last.
+  uint32_t inactive_brackets_ = 0;  // The first ones, which contain a link.
+  uint32_t failures_ = 0;
+  bool knows_last_ticks_ = false;
+  std::array<uint32_t, kMaxTicks + 1> last_ticks_;  // By size of the run.
+};
+
+// =============================================================================
+// HTML Output
+// =============================================================================
+
+// Builds the resulting string in place. Everything that is appended may write
+// up to kSlack bytes more than it needs, which keeps short copies simple.
+class HtmlWriter {
+ public:
+  static constexpr size_t kSlack = 64;
+
+  explicit HtmlWriter(size_t expected_size) {
+    html_.reserve(expected_size + 2 * kSlack);
+    cursor_ = begin_ = html_.data();
+    Grow(0);
+  }
+
+  std::pmr::string Finish() {
+    html_.resize(static_cast<size_t>(cursor_ - begin_));
+    return std::move(html_);
+  }
+
+  // Direct access for inner loops. At least kSlack bytes may be written if
+  // cursor() <= limit(); Reserve() makes sure of that.
+  char* cursor() const { return cursor_; }
+  const char* limit() const { return limit_; }
+  void set_cursor(char* cursor) { cursor_ = cursor; }
+
+  // Makes room for `size` bytes and the slack.
+  MARKUS_ALWAYS_INLINE_ void Reserve(size_t size = 0) {
+    if (limit_ - cursor_ < static_cast<ptrdiff_t>(size)) [[unlikely]] {
+      Grow(size);
+    }
+  }
+
+  // Appends a string literal.
+  template <size_t kSize>
+  MARKUS_ALWAYS_INLINE_ void Put(const char (&text)[kSize]) {
+    static_assert(kSize <= kSlack);
+    Reserve();
+    std::memcpy(cursor_, text, kSize - 1);
+    cursor_ += kSize - 1;
+  }
+
+  void Put(char c) {
+    Reserve();
+    *cursor_++ = c;
+  }
+
+  // Starts a new line, unless the output is at the start of one.
+  MARKUS_ALWAYS_INLINE_ void StartLine() {
+    if (cursor_ != begin_ && cursor_[-1] != '\n') Put('\n');
+  }
+
+  // Appends text as it is.
+  void Append(std::string_view text) {
+    if (text.empty()) return;
+    Reserve(text.size());
+    std::memcpy(cursor_, text.data(), text.size());
+    cursor_ += text.size();
+  }
+
+  // Appends text with " & < > escaped. If `kIsCode` is set, line endings turn
+  // into spaces. If `kIsPadded` is set, there are 16 readable bytes after it.
+  template <bool kIsCode = false, bool kIsPadded = false>
+  void AppendEscaped(std::string_view text) {
+    const char* p = text.data();
+    size_t left = text.size();
+    while (left > 0) {
+      Reserve();
+      Vec16 v = kIsPadded || left >= 16 ? Vec16::Load(p)
+                                        : Vec16::LoadPartial(p, left);
+      if constexpr (kIsCode) {
+        v = v ^ (v.Equals('\n') & Vec16::Splat('\n' ^ ' '));
+      }
+      v.Store(cursor_);
+      // The bit after the last byte stands for the end of the text.
+      const size_t block = std::min<size_t>(left, 16);
+      const uint32_t specials = HtmlSpecials(v).Mask() | uint32_t{1} << block;
+      const uint32_t plain = static_cast<uint32_t>(std::countr_zero(specials));
+      cursor_ += plain;
+      p += plain;
+      left -= plain;
+      if (plain == block) continue;
+      PutEscaped(*p++);
+      --left;
+    }
+  }
+
+ private:
+  static constexpr size_t kWindow = 32 * 1024;
+
+  void PutEscaped(char c) {
+    switch (c) {
+      case '"':
+        return Put("&quot;");
+      case '&':
+        return Put("&amp;");
+      case '<':
+        return Put("&lt;");
+      default:
+        return Put("&gt;");
+    }
+  }
+
+  // The string's size is always ahead of the cursor. It grows in small steps,
+  // because every step clears the new bytes, and that is fast only as long as
+  // they stay in the cache until they are overwritten.
+  MARKUS_NOINLINE_ void Grow(size_t size) {
+    const size_t used = static_cast<size_t>(cursor_ - begin_);
+    const size_t needed = used + size + 2 * kSlack;
+    if (needed > html_.capacity()) {
+      html_.reserve(std::max(needed, 2 * html_.capacity()));
+    }
+    html_.resize(std::min(html_.capacity(), needed + kWindow));
+    begin_ = html_.data();
+    cursor_ = begin_ + used;
+    limit_ = begin_ + html_.size() - kSlack;
+  }
+
+  std::pmr::string html_;
+  char* begin_;
+  char* cursor_;
+  char* limit_ = nullptr;
+};
+
+// What simple marks stand for in HTML. The size doubles as padding, so that an
+// entry can be copied as 16 bytes.
+struct MarkHtml {
+  char text[15];
+  uint8_t size;
+};
+
+inline constexpr std::array<MarkHtml, 32> kMarkHtml = [] {
+  std::array<MarkHtml, 32> table{};
+  const auto set = [&table](MarkKind kind, std::string_view text) {
+    MarkHtml& entry = table[static_cast<size_t>(kind)];
+    for (size_t i = 0; i < text.size(); ++i) entry.text[i] = text[i];
+    entry.size = static_cast<uint8_t>(text.size());
+  };
+  set(MarkKind::kQuote, "&quot;");
+  set(MarkKind::kAmpersand, "&amp;");
+  set(MarkKind::kLess, "&lt;");
+  set(MarkKind::kGreater, "&gt;");
+  set(MarkKind::kSoftBreak, "\n");
+  set(MarkKind::kHardBreak, "<br />\n");
+  set(MarkKind::kEmphasisOpen, "<em>");
+  set(MarkKind::kEmphasisClose, "</em>");
+  set(MarkKind::kStrongOpen, "<strong>");
+  set(MarkKind::kStrongClose, "</strong>");
+  set(MarkKind::kLinkClose, "</a>");
+  return table;
+}();
+
+// The character that kQuote, kAmpersand, kLess and kGreater stand for. Empty
+// for other marks.
+inline std::string_view SpecialCharacter(MarkKind kind) {
+  switch (kind) {
+    case MarkKind::kQuote:
+      return "\"";
+    case MarkKind::kAmpersand:
+      return "&";
+    case MarkKind::kLess:
+      return "<";
+    case MarkKind::kGreater:
+      return ">";
+    default:
+      return {};
+  }
+}
+
+// The text between the brackets of an autolink, given its mark.
+inline std::string_view AutolinkText(const char* text, const Mark& mark) {
+  return TextBetween(text + mark.begin + 1, text + mark.end - 1);
+}
+
+// The content of a code span, given its mark. Line endings stand for spaces.
+inline std::string_view CodeText(const char* text, const Mark& mark) {
+  return TextBetween(text + mark.begin + mark.value,
+                     text + mark.end - mark.value);
+}
+
+// Appends the plain text of an image's description. `open` is the kImageOpen
+// mark. Returns the matching kImageClose mark.
+inline const Mark* AppendImageText(const char* text, const Mark* open,
+                                   TextBuffer* out) {
+  const auto append = [out](std::string_view plain) {
+    for (char c : plain) out->Push(c == '\n' ? ' ' : c);
+  };
+  uint32_t pos = open->end;
+  for (const Mark* mark = open + 1;; ++mark) {
+    append(TextBetween(text + pos, text + mark->begin));
+    pos = mark->end;
+    switch (mark->kind) {
+      case MarkKind::kRawHtml:
+        pos = mark->value;
+        break;
+      case MarkKind::kQuote:
+      case MarkKind::kAmpersand:
+      case MarkKind::kLess:
+      case MarkKind::kGreater:
+        AppendText(SpecialCharacter(mark->kind), out);
+        break;
+      case MarkKind::kSoftBreak:
+      case MarkKind::kHardBreak:
+        out->Push(' ');
+        break;
+      case MarkKind::kCode:
+        append(CodeText(text, *mark));
+        break;
+      case MarkKind::kEntity: {
+        char buffer[4];
+        AppendText(DecodeEntity(mark->value, buffer), out);
+        break;
+      }
+      case MarkKind::kUrlAutolink:
+      case MarkKind::kEmailAutolink:
+        AppendUnescaped(AutolinkText(text, *mark), out, true);
+        break;
+      case MarkKind::kImageClose:
+        if (mark->value == open->value) return mark;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// Calls `append` with consecutive pieces of the text of a block, starting at
+// its span number `skip`.
+template <typename Append>
+void ForEachPiece(const BlockPass& blocks, const Block& block, uint32_t skip,
+                  Append append) {
+  if (block.span_count <= skip) return;
+  const Span* span = blocks.spans().begin() + block.first_span + skip;
+  const Span* const end =
+      blocks.spans().begin() + block.first_span + block.span_count;
+  const char* const source = blocks.source();
+  for (; span != end; ++span) {
+    if (span->begin <= span->end) {
+      append(TextBetween(source + span->begin, source + span->end));
+    } else {
+      append(std::string_view("   ", span->begin - span->end));
+    }
+  }
+  // The last line of the source may lack its newline.
+  if (span[-1].end == blocks.source_size() &&
+      source[blocks.source_size() - 1] != '\n') {
+    append(std::string_view("\n"));
+  }
+}
+
+// The pieces of HTML that do not depend on where the content comes from.
+
+inline void AppendHeadingStart(int level, HtmlWriter* html) {
+  html->StartLine();
+  html->Put("<h");
+  html->Put(static_cast<char>('0' + level));
+  html->Put('>');
+}
+
+inline void AppendHeadingEnd(int level, HtmlWriter* html) {
+  html->Put("</h");
+  html->Put(static_cast<char>('0' + level));
+  html->Put(">\n");
+}
+
+inline void AppendListStart(bool is_ordered, int start, HtmlWriter* html) {
+  html->StartLine();
+  if (!is_ordered) {
+    html->Put("<ul>\n");
+  } else if (start == 1) {
+    html->Put("<ol>\n");
+  } else {
+    html->Put("<ol start=\"");
+    html->Append(std::to_string(start));
+    html->Put("\">\n");
+  }
+}
+
+inline void AppendListEnd(bool is_ordered, HtmlWriter* html) {
+  if (is_ordered) {
+    html->Put("</ol>\n");
+  } else {
+    html->Put("</ul>\n");
+  }
+}
+
+// `info` is the info string of a fenced code block, without escapes.
+inline void AppendCodeBlockStart(std::string_view info, HtmlWriter* html) {
+  html->StartLine();
+  size_t language = 0;
+  while (language < info.size() && !Is(info[language], kWhitespace)) ++language;
+  if (language == 0) {
+    html->Put("<pre><code>");
+  } else {
+    html->Put("<pre><code class=\"language-");
+    html->AppendEscaped(info.substr(0, language));
+    html->Put("\">");
+  }
+}
+
+inline void AppendTitle(std::string_view title, HtmlWriter* html) {
+  if (title.empty()) return;
+  html->Put(" title=\"");
+  html->AppendEscaped(title);
+  html->Put('"');
+}
+
+// Renders the block tape as HTML.
+class TapeRenderer {
+ public:
+  explicit TapeRenderer(BlockPass* blocks)
+      : blocks_(*blocks),
+        inlines_(&blocks->references()),
+        html_(size_t{blocks->source_size()} + blocks->source_size() / 4) {}
+
+  std::pmr::string Render() {
+    for (const Block& block : blocks_.blocks()) RenderBlock(block);
+    return html_.Finish();
+  }
+
+ private:
+  void RenderBlock(const Block& block) {
+    switch (block.kind) {
+      case BlockKind::kParagraph:
+        if (!is_tight_.empty() && is_tight_.back()) {
+          RenderInlines(block);
+        } else {
+          html_.StartLine();
+          html_.Put("<p>");
+          RenderInlines(block);
+          html_.Put("</p>\n");
+        }
+        break;
+      case BlockKind::kHeading:
+        AppendHeadingStart(block.level, &html_);
+        RenderInlines(block);
+        AppendHeadingEnd(block.level, &html_);
+        break;
+      case BlockKind::kThematicBreak:
+        html_.StartLine();
+        html_.Put("<hr />\n");
+        break;
+      case BlockKind::kIndentedCode:
+        AppendCodeBlockStart({}, &html_);
+        RenderCode(block, 0);
+        break;
+      case BlockKind::kFencedCode:
+        AppendCodeBlockStart(Unescape(SpanText(block.first_span)), &html_);
+        RenderCode(block, 1);
+        break;
+      case BlockKind::kHtml:
+        html_.StartLine();
+        ForEachPiece(blocks_, block, 0,
+                     [this](std::string_view text) { html_.Append(text); });
+        break;
+      case BlockKind::kQuoteOpen:
+        html_.StartLine();
+        html_.Put("<blockquote>\n");
+        is_tight_.Push(false);
+        break;
+      case BlockKind::kQuoteClose:
+        html_.StartLine();
+        html_.Put("</blockquote>\n");
+        is_tight_.Pop();
+        break;
+      case BlockKind::kListOpen:
+        AppendListStart(IsOrdered(block), static_cast<int>(block.number),
+                        &html_);
+        is_tight_.Push(block.tight);
+        break;
+      case BlockKind::kListClose:
+        AppendListEnd(IsOrdered(block), &html_);
+        is_tight_.Pop();
+        break;
+      case BlockKind::kItemOpen:
+        html_.Put("<li>");
+        break;
+      case BlockKind::kItemClose:
+        html_.Put("</li>\n");
+        break;
+    }
+  }
+
+  void RenderCode(const Block& block, uint32_t skip) {
+    ForEachPiece(blocks_, block, skip,
+                 [this](std::string_view text) { html_.AppendEscaped(text); });
+    html_.Put("</code></pre>\n");
+  }
+
+  void RenderInlines(const Block& block) {
+    const std::string_view content = InlineText(block);
+    if (content.empty()) return;
+    const char* const text = content.data();
+    inlines_.Run(text, static_cast<uint32_t>(content.size()));
+
+    // Between two marks there is plain text, which is usually short. Copy a
+    // fixed amount and correct the cursor afterwards.
+    uint32_t pos = 0;
+    char* cursor = html_.cursor();
+    const Mark* const end = inlines_.marks().end();
+    for (const Mark* mark = inlines_.marks().begin(); mark != end; ++mark) {
+      const uint32_t plain = mark->begin - pos;
+      if (plain > 32 || cursor > html_.limit()) [[unlikely]] {
+        html_.set_cursor(cursor);
+        html_.Append({text + pos, plain});
+        html_.Reserve();
+        cursor = html_.cursor();
+      } else {
+        Vec16::Load(text + pos).Store(cursor);
+        Vec16::Load(text + pos + 16).Store(cursor + 16);
+        cursor += plain;
+      }
+      pos = mark->end;
+      if (mark->kind < MarkKind::kLinkOpen) {
+        const MarkHtml& html = kMarkHtml[static_cast<size_t>(mark->kind)];
+        Vec16::Load(html.text).Store(cursor);
+        cursor += html.size;
+      } else {
+        html_.set_cursor(cursor);
+        mark = RenderMark(text, mark);
+        pos = mark->end;
+        cursor = html_.cursor();
+      }
+    }
+    html_.set_cursor(cursor);
+    html_.Append(content.substr(pos));
+  }
+
+  // Renders one of the marks that are not in kMarkHtml. Returns the last mark
+  // that this includes.
+  const Mark* RenderMark(const char* text, const Mark* mark) {
+    switch (mark->kind) {
+      case MarkKind::kLinkOpen: {
+        const LinkTarget& target = inlines_.links()[mark->value];
+        html_.Put("<a href=\"");
+        RenderDestination(text, target);
+        html_.Put('"');
+        RenderTitle(text, target);
+        html_.Put('>');
+        break;
+      }
+      case MarkKind::kImageOpen: {
+        const LinkTarget& target = inlines_.links()[mark->value];
+        html_.Put("<img src=\"");
+        RenderDestination(text, target);
+        html_.Put("\" alt=\"");
+        scratch_.Clear();
+        mark = AppendImageText(text, mark, &scratch_);
+        html_.AppendEscaped(ViewOf(scratch_));
+        html_.Put('"');
+        RenderTitle(text, target);
+        html_.Put(" />");
+        break;
+      }
+      case MarkKind::kCode:
+        html_.Put("<code>");
+        html_.AppendEscaped<true, true>(CodeText(text, *mark));
+        html_.Put("</code>");
+        break;
+      case MarkKind::kEntity: {
+        char buffer[4];
+        html_.AppendEscaped(DecodeEntity(mark->value, buffer));
+        break;
+      }
+      case MarkKind::kUrlAutolink:
+      case MarkKind::kEmailAutolink: {
+        const std::string_view link = AutolinkText(text, *mark);
+        html_.Put("<a href=\"");
+        if (mark->kind == MarkKind::kEmailAutolink) html_.Put("mailto:");
+        RenderUrl(link, true);
+        html_.Put("\">");
+        html_.AppendEscaped(Unescape(link, true));
+        html_.Put("</a>");
+        break;
+      }
+      default:
+        break;
+    }
+    return mark;
+  }
+
+  void RenderDestination(const char* text, const LinkTarget& target) {
+    if (target.reference == ReferenceTable::kNotFound) {
+      RenderUrl(TextBetween(text + target.destination.begin,
+                            text + target.destination.end));
+    } else {
+      html_.AppendEscaped(blocks_.references().destination(target.reference));
+    }
+  }
+
+  void RenderTitle(const char* text, const LinkTarget& target) {
+    if (target.reference == ReferenceTable::kNotFound) {
+      AppendTitle(Unescape(TextBetween(text + target.title.begin,
+                                       text + target.title.end)),
+                  &html_);
+    } else {
+      AppendTitle(blocks_.references().title(target.reference), &html_);
+    }
+  }
+
+  void RenderUrl(std::string_view url, bool is_autolink = false) {
+    if (IsPlainUrl(url)) return html_.Append(url);
+    scratch_.Clear();
+    AppendUrl(url, &scratch_, is_autolink);
+    html_.AppendEscaped(ViewOf(scratch_));
+  }
+
+  // The result is valid until `scratch_` is used again.
+  std::string_view Unescape(std::string_view text, bool is_autolink = false) {
+    if (!HasEscapes(text)) return text;
+    scratch_.Clear();
+    AppendUnescaped(text, &scratch_, is_autolink);
+    return ViewOf(scratch_);
+  }
+
+  std::string_view SpanText(uint32_t i) const {
+    const Span span = blocks_.spans()[i];
+    return {blocks_.source() + span.begin, span.end - span.begin};
+  }
+
+  // Returns the text of a paragraph or heading in the form that InlinePass
+  // needs. The source is used in place if the text is in one piece.
+  std::string_view InlineText(const Block& block) {
+    const Span span = blocks_.spans()[block.first_span];
+    if (block.span_count == 1 && span.begin > 0 &&
+        blocks_.source_size() - span.end >= kPadding) {
+      return SpanText(block.first_span);
+    }
+    gathered_.Clear();
+    gathered_.Push(' ');
+    for (uint32_t i = 0; i < block.span_count; ++i) {
+      AppendText(SpanText(block.first_span + i), &gathered_);
+    }
+    const uint32_t size = gathered_.size() - 1;
+    std::memset(gathered_.Extend(kPadding), ' ', kPadding);
+    return {gathered_.data() + 1, size};
+  }
+
+  BlockPass& blocks_;
+  InlinePass inlines_;
+  HtmlWriter html_;
+  FlatArray<bool, 32> is_tight_;  // For every open list or block quote.
+  TextBuffer gathered_;
+  TextBuffer scratch_;
+};
+
+// =============================================================================
+// Document Construction
+// =============================================================================
+
+// Turns the text of one block after another into inline nodes.
+class InlineBuilder {
+ public:
+  // New nodes are added to `nodes`.
+  InlineBuilder(ReferenceTable* references, std::pmr::vector<InlineNode>* nodes)
+      : references_(*references), pass_(references), nodes_(*nodes) {}
+
+  // Parses `size` bytes at `text`; see InlinePass::Run(). Returns the ids of
+  // the outermost nodes. The nodes refer to `kept`, which is a copy of the text
+  // that has to outlive them, or the text itself. If the copy is `writable`,
+  // numeric character references in it are replaced by what they stand for.
+  // Otherwise, they are not resolved.
+  std::pmr::vector<InlineNodeId> Build(const char* text, uint32_t size,
+                                       const char* kept, char* writable) {
+    text_ = text;
+    kept_ = kept;
+    writable_ = writable;
+    plain_begin_ = 0;
+    ids_.Clear();
+    parents_.Clear();
+    if (size != 0) {
+      pass_.Run(text, size);
+      const Mark* const end = pass_.marks().end();
+      for (const Mark* mark = pass_.marks().begin(); mark != end; ++mark) {
+        mark = AddMark(mark);
+      }
+      EndText(size);
+    }
+    return {ids_.begin(), ids_.end()};
+  }
+
+ private:
+  // A node that is still missing its children.
+  struct Parent {
+    uint32_t first_child;  // Index into ids_.
+    uint32_t link;         // Index into InlinePass::links().
+  };
+
+  // Adds the nodes for a mark, and for the text before it. Returns the last
+  // mark that this includes.
+  const Mark* AddMark(const Mark* mark) {
+    if (mark->kind == MarkKind::kNone) return mark;
+    const std::string_view special = SpecialCharacter(mark->kind);
+    const bool is_escape = text_[mark->begin] == '\\';
+    if (!special.empty() && !is_escape && mark->end - mark->begin == 1) {
+      return mark;  // The character stands for itself.
+    }
+    EndText(mark->begin);
+    plain_begin_ = mark->end;
+    if (!special.empty()) {
+      if (is_escape) {
+        plain_begin_ = mark->begin + 1;
+      } else {
+        Add<Text>(special);
+      }
+      return mark;
+    }
+    switch (mark->kind) {
+      case MarkKind::kRawHtml:
+        Add<HtmlInline>(Kept(mark->begin, mark->value));
+        plain_begin_ = mark->value;
+        break;
+      case MarkKind::kSoftBreak:
+        Add<SoftBreak>();
+        break;
+      case MarkKind::kHardBreak:
+        Add<HardBreak>();
+        break;
+      case MarkKind::kEmphasisOpen:
+      case MarkKind::kStrongOpen:
+      case MarkKind::kLinkOpen:
+        parents_.Push({ids_.size(), mark->value});
+        break;
+      case MarkKind::kEmphasisClose:
+        AddParent<Emphasis>();
+        break;
+      case MarkKind::kStrongClose:
+        AddParent<Strong>();
+        break;
+      case MarkKind::kLinkClose: {
+        const LinkTarget& target = pass_.links()[parents_.back().link];
+        Link& link = AddParent<Link>();
+        link.destination = Destination(target);
+        link.title = Title(target);
+        break;
+      }
+      case MarkKind::kImageOpen: {
+        const LinkTarget& target = pass_.links()[mark->value];
+        Image& image = Add<Image>();
+        image.destination = Destination(target);
+        image.title = Title(target);
+        scratch_.Clear();
+        mark = AppendImageText(text_, mark, &scratch_);
+        image.alt_text = ViewOf(scratch_);
+        plain_begin_ = mark->end;
+        break;
+      }
+      case MarkKind::kCode: {
+        std::pmr::string& content = Add<Code>().content;
+        content = CodeText(text_, *mark);
+        std::replace(content.begin(), content.end(), '\n', ' ');
+        break;
+      }
+      case MarkKind::kEntity:
+        AddEntity(mark->begin, {mark->end - mark->begin, mark->value});
+        break;
+      case MarkKind::kUrlAutolink:
+      case MarkKind::kEmailAutolink:
+        AddAutolink(*mark);
+        break;
+      default:
+        break;
+    }
+    return mark;
+  }
+
+  // Adds nodes for the plain text from `plain_begin_` to `end`.
+  void EndText(uint32_t end) {
+    while (plain_begin_ < end) {
+      const char* const newline = static_cast<const char*>(
+          std::memchr(text_ + plain_begin_, '\n', end - plain_begin_));
+      const uint32_t line_end =
+          newline != nullptr ? static_cast<uint32_t>(newline - text_) : end;
+      if (line_end > plain_begin_) Add<Text>(Kept(plain_begin_, line_end));
+      if (newline == nullptr) return;
+      Add<SoftBreak>();
+      plain_begin_ = line_end + 1;
+    }
+  }
+
+  void AddEntity(uint32_t begin, Entity entity) {
+    if ((entity.value & Entity::kNumeric) == 0) {
+      Add<Text>(EntityText(static_cast<int>(entity.value)));
+    } else if (writable_ != nullptr) {
+      // The shortest numeric reference is as long as the longest character.
+      char buffer[4];
+      const std::string_view character = DecodeEntity(entity.value, buffer);
+      std::memcpy(writable_ + begin, character.data(), character.size());
+      Add<Text>(std::string_view(writable_ + begin, character.size()));
+    } else {
+      Add<Text>(Kept(begin, begin + entity.length));
+    }
+  }
+
+  void AddAutolink(const Mark& mark) {
+    scratch_.Clear();
+    AppendUrl(AutolinkText(text_, mark), &scratch_, true);
+    std::pmr::string destination;
+    if (mark.kind == MarkKind::kEmailAutolink) destination = "mailto:";
+    destination += ViewOf(scratch_);
+
+    parents_.Push({ids_.size(), 0});
+    const uint32_t end = mark.end - 1;
+    plain_begin_ = mark.begin + 1;
+    for (uint32_t pos = plain_begin_; pos < end; ++pos) {
+      if (text_[pos] != '&') continue;
+      const Entity entity = ParseEntity(text_ + pos, text_ + end);
+      if (entity.length == 0) continue;
+      EndText(pos);
+      AddEntity(pos, entity);
+      plain_begin_ = pos + entity.length;
+      pos = plain_begin_ - 1;
+    }
+    EndText(end);
+    plain_begin_ = mark.end;
+    AddParent<Link>().destination = std::move(destination);
+  }
+
+  template <typename Node, typename... Args>
+  Node& Add(Args&&... args) {
+    ids_.Push(static_cast<InlineNodeId>(nodes_.size()));
+    return *std::get_if<Node>(&nodes_.emplace_back(
+        std::in_place_type<Node>, std::forward<Args>(args)...));
+  }
+
+  // Adds the node for the innermost parent, with all nodes since it was opened
+  // as its children.
+  template <typename Node>
+  Node& AddParent() {
+    const uint32_t first = parents_.back().first_child;
+    parents_.Pop();
+    std::pmr::vector<InlineNodeId> children(ids_.begin() + first, ids_.end());
+    ids_.Truncate(first);
+    Node& node = Add<Node>();
+    node.children = std::move(children);
+    return node;
+  }
+
+  std::string_view Destination(const LinkTarget& target) {
+    if (target.reference != ReferenceTable::kNotFound) {
+      return references_.destination(target.reference);
+    }
+    scratch_.Clear();
+    AppendUrl(TextBetween(text_ + target.destination.begin,
+                          text_ + target.destination.end),
+              &scratch_);
+    return ViewOf(scratch_);
+  }
+
+  std::string_view Title(const LinkTarget& target) {
+    if (target.reference != ReferenceTable::kNotFound) {
+      return references_.title(target.reference);
+    }
+    scratch_.Clear();
+    AppendUnescaped(
+        TextBetween(text_ + target.title.begin, text_ + target.title.end),
+        &scratch_);
+    return ViewOf(scratch_);
+  }
+
+  std::string_view Kept(uint32_t begin, uint32_t end) const {
+    return TextBetween(kept_ + begin, kept_ + end);
+  }
+
+  ReferenceTable& references_;
+  InlinePass pass_;
+  std::pmr::vector<InlineNode>& nodes_;
+
+  const char* text_ = nullptr;
+  const char* kept_ = nullptr;
+  char* writable_ = nullptr;
+  uint32_t plain_begin_ = 0;         // Start of the text that has no node yet.
+  FlatArray<InlineNodeId, 64> ids_;  // Nodes that have no parent yet.
+  FlatArray<Parent, 16> parents_;    // Innermost last.
+  TextBuffer scratch_;
+};
+
+// Turns the block tape into a document.
+class DocumentBuilder {
+ public:
+  explicit DocumentBuilder(BlockPass* blocks)
+      : blocks_(*blocks), inlines_(&blocks->references(), &doc_.inline_nodes) {}
+
+  Document Build() {
+    KeepText();
+    KeepReferences();
+    ReserveBlocks();
+    for (const Block& block : blocks_.blocks()) AddBlock(block);
+    return std::move(doc_);
+  }
+
+ private:
+  // An open container.
+  struct Parent {
+    BlockNode* node;       // The block quote or list.
+    uint32_t first_child;  // Index into ids_.
+  };
+
+  static bool HasInlines(const Block& block) {
+    return block.kind == BlockKind::kParagraph ||
+           block.kind == BlockKind::kHeading;
+  }
+
+  // Copies the source, because the document must not depend on it. Behind that
+  // there is room for the text of blocks that are in several pieces.
+  void KeepText() {
+    const uint32_t source_size = blocks_.source_size();
+    size_t size = 1 + size_t{source_size} + kPadding;
+    for (const Block& block : blocks_.blocks()) {
+      if (block.span_count < 2 || !HasInlines(block)) continue;
+      for (uint32_t i = 0; i < block.span_count; ++i) {
+        size += SpanText(block.first_span + i).size();
+      }
+    }
+    std::shared_ptr<char[]> text(new char[size]);
+    text[0] = ' ';
+    std::memset(text.get() + size - kPadding, ' ', kPadding);
+    source_ = text.get() + 1;
+    if (source_size != 0) {
+      std::memcpy(source_, blocks_.source(), source_size);
+    }
+    free_text_ = source_ + source_size;
+    doc_.text = std::move(text);
+  }
+
+  void KeepReferences() {
+    const ReferenceTable& references = blocks_.references();
+    doc_.link_references.reserve(references.size());
+    for (uint32_t i = 0; i < references.size(); ++i) {
+      doc_.link_references.emplace(
+          std::pmr::string(references.label(i)),
+          std::make_pair(std::pmr::string(references.destination(i)),
+                         std::pmr::string(references.title(i))));
+    }
+  }
+
+  // Allocates exactly as many block nodes as are needed. They will not move, so
+  // Parent can refer to them.
+  void ReserveBlocks() {
+    size_t outermost = 0;
+    size_t nested = 0;
+    size_t depth = 0;
+    for (const Block& block : blocks_.blocks()) {
+      if (IsClose(block.kind)) {
+        --depth;
+        continue;
+      }
+      if (block.kind != BlockKind::kItemOpen) {
+        ++(depth == 0 ? outermost : nested);
+      }
+      if (IsOpen(block.kind)) ++depth;
+    }
+    doc_.children.reserve(outermost);
+    doc_.block_nodes.reserve(nested);
+  }
+
+  void AddBlock(const Block& block) {
+    switch (block.kind) {
+      case BlockKind::kParagraph:
+        Add<Paragraph>().children = Inlines(block);
+        break;
+      case BlockKind::kHeading: {
+        Heading& heading = Add<Heading>();
+        heading.level = block.level;
+        heading.children = Inlines(block);
+        break;
+      }
+      case BlockKind::kThematicBreak:
+        Add<ThematicBreak>();
+        break;
+      case BlockKind::kIndentedCode:
+        AppendPieces(block, 0, &Add<CodeBlock>().content);
+        break;
+      case BlockKind::kFencedCode: {
+        CodeBlock& code = Add<CodeBlock>();
+        code.is_fenced = true;
+        scratch_.Clear();
+        AppendUnescaped(SpanText(block.first_span), &scratch_);
+        code.info_string = ViewOf(scratch_);
+        AppendPieces(block, 1, &code.content);
+        break;
+      }
+      case BlockKind::kHtml: {
+        HtmlBlock& html = Add<HtmlBlock>();
+        html.block_type = block.level;
+        AppendPieces(block, 0, &html.content);
+        break;
+      }
+      case BlockKind::kQuoteOpen:
+        Add<BlockQuote>();
+        parents_.Push({added_, ids_.size()});
+        break;
+      case BlockKind::kQuoteClose: {
+        BlockQuote& quote = *std::get_if<BlockQuote>(parents_.back().node);
+        quote.children = TakeChildren();
+        break;
+      }
+      case BlockKind::kListOpen: {
+        List& list = Add<List>();
+        list.is_ordered = IsOrdered(block);
+        list.is_tight = block.tight;
+        if (list.is_ordered) {
+          list.start = static_cast<int>(block.number);
+          list.delimiter = block.marker;
+        } else {
+          list.bullet_char = block.marker;
+        }
+        parents_.Push({added_, ids_.size()});
+        break;
+      }
+      case BlockKind::kListClose:
+        parents_.Pop();
+        break;
+      case BlockKind::kItemOpen:
+        parents_.Push({parents_.back().node, ids_.size()});
+        break;
+      case BlockKind::kItemClose: {
+        List& list = *std::get_if<List>(parents_.back().node);
+        ListItem& item = list.items.emplace_back();
+        item.is_tight = list.is_tight;
+        item.children = TakeChildren();
+        break;
+      }
+    }
+  }
+
+  // Adds a node to the innermost container, or to the document.
+  template <typename Node>
+  Node& Add() {
+    if (!parents_.empty()) {
+      ids_.Push(static_cast<BlockNodeId>(doc_.block_nodes.size()));
+    }
+    auto& nodes = parents_.empty() ? doc_.children : doc_.block_nodes;
+    added_ = &nodes.emplace_back(std::in_place_type<Node>);
+    return *std::get_if<Node>(added_);
+  }
+
+  // Closes the innermost container and returns its children.
+  std::pmr::vector<BlockNodeId> TakeChildren() {
+    const uint32_t first = parents_.back().first_child;
+    parents_.Pop();
+    std::pmr::vector<BlockNodeId> children(ids_.begin() + first, ids_.end());
+    ids_.Truncate(first);
+    return children;
+  }
+
+  std::pmr::vector<InlineNodeId> Inlines(const Block& block) {
+    char* text = source_ + blocks_.spans()[block.first_span].begin;
+    uint32_t size = 0;
+    if (block.span_count == 1) {
+      size = static_cast<uint32_t>(SpanText(block.first_span).size());
+    } else {
+      text = free_text_;
+      for (uint32_t i = 0; i < block.span_count; ++i) {
+        const std::string_view piece = SpanText(block.first_span + i);
+        std::memcpy(free_text_, piece.data(), piece.size());
+        free_text_ += piece.size();
+      }
+      size = static_cast<uint32_t>(free_text_ - text);
+    }
+    return inlines_.Build(text, size, text, text);
+  }
+
+  void AppendPieces(const Block& block, uint32_t skip, std::pmr::string* out) {
+    size_t size = 0;
+    ForEachPiece(blocks_, block, skip,
+                 [&size](std::string_view text) { size += text.size(); });
+    out->reserve(size);
+    ForEachPiece(blocks_, block, skip,
+                 [out](std::string_view text) { out->append(text); });
+  }
+
+  std::string_view SpanText(uint32_t i) const {
+    const Span span = blocks_.spans()[i];
+    return {blocks_.source() + span.begin, span.end - span.begin};
+  }
+
+  BlockPass& blocks_;
+  Document doc_;
+  InlineBuilder inlines_;
+  char* source_ = nullptr;          // The copy of the source.
+  char* free_text_ = nullptr;       // The free space behind it.
+  BlockNode* added_ = nullptr;      // The node that Add() returned last.
+  FlatArray<BlockNodeId, 64> ids_;  // Nodes that have no parent yet.
+  FlatArray<Parent, 32> parents_;   // Open containers, innermost last.
+  TextBuffer scratch_;
+};
+
+// =============================================================================
+// Document Traversal
+// =============================================================================
+
+// Shows the nodes of a document to a visitor, in order. Calls Enter() for each
+// node. If the node can have children, Enter() returns whether to go on with
+// them; if so, Leave() is called after the last one.
+//
+// The stack is explicit: how deep a document is must only depend on the memory.
+template <typename Visitor>
+class DocumentWalker {
+ public:
+  DocumentWalker(const Document& doc, Visitor* visitor)
+      : doc_(doc), visitor_(*visitor) {}
+
+  void Walk() {
+    for (const BlockNode& block : doc_.children) {
+      EnterBlock(block);
+      while (!containers_.empty()) {
+        const void* const node = containers_.back().node;
+        switch (containers_.back().type) {
+          case NodeType::kBlockQuote:
+            Continue(*static_cast<const BlockQuote*>(node));
+            break;
+          case NodeType::kList:
+            Continue(*static_cast<const List*>(node));
+            break;
+          default:
+            Continue(*static_cast<const ListItem*>(node));
+            break;
+        }
+      }
+    }
+  }
+
+ private:
+  struct Container {
+    const void* node;
+    NodeType type;
+    uint32_t next;  // Index of the next child.
+  };
+
+  struct InlineParent {
+    const InlineNode* node;  // Null for the block.
+    const InlineNodeId* next;
+    const InlineNodeId* end;
+  };
+
+  void EnterBlock(const BlockNode& block) {
+    std::visit([this](const auto& node) { this->Enter(node); }, block);
+  }
+
+  template <typename Node>
+  void Enter(const Node& node) {
+    if constexpr (Node::kType == NodeType::kBlockQuote ||
+                  Node::kType == NodeType::kList ||
+                  Node::kType == NodeType::kListItem) {
+      if (visitor_.Enter(node)) containers_.Push({&node, Node::kType, 0});
+    } else if constexpr (Node::kType == NodeType::kParagraph ||
+                         Node::kType == NodeType::kHeading) {
+      if (!visitor_.Enter(node)) return;
+      WalkInlines(node.children);
+      visitor_.Leave(node);
+    } else {
+      visitor_.Enter(node);
+    }
+  }
+
+  // Goes on with the next child of a container, or leaves it.
+  template <typename Node>
+  void Continue(const Node& node) {
+    const uint32_t next = containers_.back().next++;
+    if constexpr (Node::kType == NodeType::kList) {
+      if (next < node.items.size()) return Enter(node.items[next]);
+    } else {
+      if (next < node.children.size()) {
+        return EnterBlock(doc_.block_nodes[node.children[next]]);
+      }
+    }
+    visitor_.Leave(node);
+    containers_.Pop();
+  }
+
+  void WalkInlines(const std::pmr::vector<InlineNodeId>& ids) {
+    InlineParent parent = {nullptr, ids.data(), ids.data() + ids.size()};
+    while (true) {
+      if (parent.next == parent.end) {
+        if (parent.node == nullptr) return;
+        std::visit(
+            [this](const auto& node) {
+              if constexpr (requires { node.children; }) visitor_.Leave(node);
+            },
+            *parent.node);
+        parent = inline_parents_.back();
+        inline_parents_.Pop();
+        continue;
+      }
+      const InlineNode& child = doc_.inline_nodes[*parent.next++];
+      std::visit(
+          [this, &child, &parent](const auto& node) {
+            if constexpr (requires { node.children; }) {
+              if (!visitor_.Enter(node)) return;
+              inline_parents_.Push(parent);
+              const InlineNodeId* const children = node.children.data();
+              parent = {&child, children, children + node.children.size()};
+            } else {
+              visitor_.Enter(node);
+            }
+          },
+          child);
+    }
+  }
+
+  const Document& doc_;
+  Visitor& visitor_;
+  FlatArray<Container, 32> containers_;
+  FlatArray<InlineParent, 32> inline_parents_;
+};
+
+// Renders the nodes of a document as HTML.
+class HtmlVisitor {
+ public:
+  explicit HtmlVisitor(HtmlWriter* html) : html_(*html) {}
+
+  bool Enter(const Paragraph&) {
+    if (IsIn(Context::kTightItem)) return true;
+    html_.StartLine();
+    html_.Put("<p>");
+    return true;
+  }
+  void Leave(const Paragraph&) {
+    if (!IsIn(Context::kTightItem)) html_.Put("</p>\n");
+  }
+
+  bool Enter(const Heading& node) {
+    if (node.level < 1 || node.level > 6) return false;
+    AppendHeadingStart(node.level, &html_);
+    return true;
+  }
+  void Leave(const Heading& node) { AppendHeadingEnd(node.level, &html_); }
+
+  void Enter(const ThematicBreak&) {
+    html_.StartLine();
+    html_.Put("<hr />\n");
+  }
+
+  void Enter(const CodeBlock& node) {
+    AppendCodeBlockStart(node.info_string, &html_);
+    html_.AppendEscaped(node.content);
+    html_.Put("</code></pre>\n");
+  }
+
+  void Enter(const HtmlBlock& node) {
+    html_.StartLine();
+    html_.Append(node.content);
+    html_.StartLine();
+  }
+
+  bool Enter(const BlockQuote&) {
+    html_.StartLine();
+    html_.Put("<blockquote>\n");
+    context_.Push(Context::kQuote);
+    return true;
+  }
+  void Leave(const BlockQuote&) {
+    html_.StartLine();
+    html_.Put("</blockquote>\n");
+    context_.Pop();
+  }
+
+  bool Enter(const List& node) {
+    AppendListStart(node.is_ordered, node.start, &html_);
+    context_.Push(node.is_tight ? Context::kTightList : Context::kLooseList);
+    return true;
+  }
+  void Leave(const List& node) {
+    AppendListEnd(node.is_ordered, &html_);
+    context_.Pop();
+  }
+
+  // Items that are not in a list are ignored.
+  bool Enter(const ListItem&) {
+    const bool is_tight = IsIn(Context::kTightList);
+    if (!is_tight && !IsIn(Context::kLooseList)) return false;
+    html_.Put("<li>");
+    context_.Push(is_tight ? Context::kTightItem : Context::kLooseItem);
+    return true;
+  }
+  void Leave(const ListItem&) {
+    html_.Put("</li>\n");
+    context_.Pop();
+  }
+
+  void Enter(const Text& node) { html_.AppendEscaped(node.content); }
+  void Enter(const SoftBreak&) { html_.Put('\n'); }
+  void Enter(const HardBreak&) { html_.Put("<br />\n"); }
+  void Enter(const Code& node) {
+    html_.Put("<code>");
+    html_.AppendEscaped(node.content);
+    html_.Put("</code>");
+  }
+
+  bool Enter(const Emphasis&) {
+    html_.Put("<em>");
+    return true;
+  }
+  void Leave(const Emphasis&) { html_.Put("</em>"); }
+
+  bool Enter(const Strong&) {
+    html_.Put("<strong>");
+    return true;
+  }
+  void Leave(const Strong&) { html_.Put("</strong>"); }
+
+  bool Enter(const Link& node) {
+    html_.Put("<a href=\"");
+    html_.AppendEscaped(node.destination);
+    html_.Put('"');
+    AppendTitle(node.title, &html_);
+    html_.Put('>');
+    return true;
+  }
+  void Leave(const Link&) { html_.Put("</a>"); }
+
+  void Enter(const Image& node) {
+    html_.Put("<img src=\"");
+    html_.AppendEscaped(node.destination);
+    html_.Put("\" alt=\"");
+    html_.AppendEscaped(node.alt_text);
+    html_.Put('"');
+    AppendTitle(node.title, &html_);
+    html_.Put(" />");
+  }
+
+  void Enter(const HtmlInline& node) { html_.Append(node.content); }
+
+ private:
+  enum class Context : uint8_t {
+    kQuote,
+    kTightList,
+    kLooseList,
+    kTightItem,
+    kLooseItem,
+  };
+
+  bool IsIn(Context context) const {
+    return !context_.empty() && context_.back() == context;
+  }
+
+  HtmlWriter& html_;
+  FlatArray<Context, 32> context_;  // Open containers, innermost last.
+};
+
+// Prints one line for each node of a document.
+class DebugVisitor {
+ public:
+  DebugVisitor(int depth, std::pmr::string* out) : depth_(depth), out_(*out) {}
+
+  bool Enter(const Document&) { return Open("Document"); }
+  bool Enter(const Paragraph&) { return Open("Paragraph"); }
+  bool Enter(const Heading& node) {
+    return Open("Heading (level ", std::to_string(node.level), ")");
+  }
+  void Enter(const ThematicBreak&) { Print("ThematicBreak"); }
+  void Enter(const CodeBlock& node) {
+    if (node.info_string.empty()) return Print("CodeBlock");
+    Print("CodeBlock (", node.info_string, ")");
+  }
+  void Enter(const HtmlBlock& node) {
+    Print("HtmlBlock (type ", std::to_string(node.block_type), ")");
+  }
+  bool Enter(const BlockQuote&) { return Open("BlockQuote"); }
+  bool Enter(const List& node) {
+    return Open("List (", node.is_ordered ? "ordered" : "unordered",
+                node.is_tight ? ", tight)" : ", loose)");
+  }
+  bool Enter(const ListItem&) { return Open("ListItem"); }
+  void Enter(const Text& node) { Print("Text: \"", node.content, "\""); }
+  void Enter(const SoftBreak&) { Print("SoftBreak"); }
+  void Enter(const HardBreak&) { Print("HardBreak"); }
+  void Enter(const Code& node) { Print("Code: \"", node.content, "\""); }
+  bool Enter(const Emphasis&) { return Open("Emphasis"); }
+  bool Enter(const Strong&) { return Open("Strong"); }
+  bool Enter(const Link& node) { return Open("Link: ", node.destination); }
+  void Enter(const Image& node) { Print("Image: ", node.destination); }
+  void Enter(const HtmlInline& node) { Print("HtmlInline: ", node.content); }
+
+  template <typename Node>
+  void Leave(const Node&) {
+    --depth_;
+  }
+
+ private:
+  template <typename... Parts>
+  void Print(const Parts&... parts) {
+    out_.append(depth_ > 0 ? 2 * static_cast<size_t>(depth_) : 0, ' ');
+    (out_.append(std::string_view(parts)), ...);
+    out_.push_back('\n');
+  }
+
+  template <typename... Parts>
+  bool Open(const Parts&... parts) {
+    Print(parts...);
+    ++depth_;
+    return true;
+  }
+
+  int depth_;
+  std::pmr::string& out_;
+};
+
+// =============================================================================
+// Data Tables
+// =============================================================================
+
+// The HTML5 named character references: "name=code point[+code point],".
+inline constexpr int kEntityCount = 2125;
+inline constexpr char kEntityText[] =
+    "AElig=C6,AMP=26,Aacute=C1,Abreve=102,Acirc=C2,Acy=410,Afr=1D504,Agrave=C0,"
+    "Alpha=391,Amacr=100,And=2A53,Aogon=104,Aopf=1D538,ApplyFunction=2061,"
+    "Aring=C5,Ascr=1D49C,Assign=2254,Atilde=C3,Auml=C4,Backslash=2216,"
+    "Barv=2AE7,Barwed=2306,Bcy=411,Because=2235,Bernoullis=212C,Beta=392,"
+    "Bfr=1D505,Bopf=1D539,Breve=2D8,Bscr=212C,Bumpeq=224E,CHcy=427,COPY=A9,"
+    "Cacute=106,Cap=22D2,CapitalDifferentialD=2145,Cayleys=212D,Ccaron=10C,"
+    "Ccedil=C7,Ccirc=108,Cconint=2230,Cdot=10A,Cedilla=B8,CenterDot=B7,"
+    "Cfr=212D,Chi=3A7,CircleDot=2299,CircleMinus=2296,CirclePlus=2295,"
+    "CircleTimes=2297,ClockwiseContourIntegral=2232,CloseCurlyDoubleQuote=201D,"
+    "CloseCurlyQuote=2019,Colon=2237,Colone=2A74,Congruent=2261,Conint=222F,"
+    "ContourIntegral=222E,Copf=2102,Coproduct=2210,"
+    "CounterClockwiseContourIntegral=2233,Cross=2A2F,Cscr=1D49E,Cup=22D3,"
+    "CupCap=224D,DD=2145,DDotrahd=2911,DJcy=402,DScy=405,DZcy=40F,Dagger=2021,"
+    "Darr=21A1,Dashv=2AE4,Dcaron=10E,Dcy=414,Del=2207,Delta=394,Dfr=1D507,"
+    "DiacriticalAcute=B4,DiacriticalDot=2D9,DiacriticalDoubleAcute=2DD,"
+    "DiacriticalGrave=60,DiacriticalTilde=2DC,Diamond=22C4,DifferentialD=2146,"
+    "Dopf=1D53B,Dot=A8,DotDot=20DC,DotEqual=2250,DoubleContourIntegral=222F,"
+    "DoubleDot=A8,DoubleDownArrow=21D3,DoubleLeftArrow=21D0,"
+    "DoubleLeftRightArrow=21D4,DoubleLeftTee=2AE4,DoubleLongLeftArrow=27F8,"
+    "DoubleLongLeftRightArrow=27FA,DoubleLongRightArrow=27F9,"
+    "DoubleRightArrow=21D2,DoubleRightTee=22A8,DoubleUpArrow=21D1,"
+    "DoubleUpDownArrow=21D5,DoubleVerticalBar=2225,DownArrow=2193,"
+    "DownArrowBar=2913,DownArrowUpArrow=21F5,DownBreve=311,"
+    "DownLeftRightVector=2950,DownLeftTeeVector=295E,DownLeftVector=21BD,"
+    "DownLeftVectorBar=2956,DownRightTeeVector=295F,DownRightVector=21C1,"
+    "DownRightVectorBar=2957,DownTee=22A4,DownTeeArrow=21A7,Downarrow=21D3,"
+    "Dscr=1D49F,Dstrok=110,ENG=14A,ETH=D0,Eacute=C9,Ecaron=11A,Ecirc=CA,"
+    "Ecy=42D,Edot=116,Efr=1D508,Egrave=C8,Element=2208,Emacr=112,"
+    "EmptySmallSquare=25FB,EmptyVerySmallSquare=25AB,Eogon=118,Eopf=1D53C,"
+    "Epsilon=395,Equal=2A75,EqualTilde=2242,Equilibrium=21CC,Escr=2130,"
+    "Esim=2A73,Eta=397,Euml=CB,Exists=2203,ExponentialE=2147,Fcy=424,Ffr=1D509,"
+    "FilledSmallSquare=25FC,FilledVerySmallSquare=25AA,Fopf=1D53D,ForAll=2200,"
+    "Fouriertrf=2131,Fscr=2131,GJcy=403,GT=3E,Gamma=393,Gammad=3DC,Gbreve=11E,"
+    "Gcedil=122,Gcirc=11C,Gcy=413,Gdot=120,Gfr=1D50A,Gg=22D9,Gopf=1D53E,"
+    "GreaterEqual=2265,GreaterEqualLess=22DB,GreaterFullEqual=2267,"
+    "GreaterGreater=2AA2,GreaterLess=2277,GreaterSlantEqual=2A7E,"
+    "GreaterTilde=2273,Gscr=1D4A2,Gt=226B,HARDcy=42A,Hacek=2C7,Hat=5E,"
+    "Hcirc=124,Hfr=210C,HilbertSpace=210B,Hopf=210D,HorizontalLine=2500,"
+    "Hscr=210B,Hstrok=126,HumpDownHump=224E,HumpEqual=224F,IEcy=415,IJlig=132,"
+    "IOcy=401,Iacute=CD,Icirc=CE,Icy=418,Idot=130,Ifr=2111,Igrave=CC,Im=2111,"
+    "Imacr=12A,ImaginaryI=2148,Implies=21D2,Int=222C,Integral=222B,"
+    "Intersection=22C2,InvisibleComma=2063,InvisibleTimes=2062,Iogon=12E,"
+    "Iopf=1D540,Iota=399,Iscr=2110,Itilde=128,Iukcy=406,Iuml=CF,Jcirc=134,"
+    "Jcy=419,Jfr=1D50D,Jopf=1D541,Jscr=1D4A5,Jsercy=408,Jukcy=404,KHcy=425,"
+    "KJcy=40C,Kappa=39A,Kcedil=136,Kcy=41A,Kfr=1D50E,Kopf=1D542,Kscr=1D4A6,"
+    "LJcy=409,LT=3C,Lacute=139,Lambda=39B,Lang=27EA,Laplacetrf=2112,Larr=219E,"
+    "Lcaron=13D,Lcedil=13B,Lcy=41B,LeftAngleBracket=27E8,LeftArrow=2190,"
+    "LeftArrowBar=21E4,LeftArrowRightArrow=21C6,LeftCeiling=2308,"
+    "LeftDoubleBracket=27E6,LeftDownTeeVector=2961,LeftDownVector=21C3,"
+    "LeftDownVectorBar=2959,LeftFloor=230A,LeftRightArrow=2194,"
+    "LeftRightVector=294E,LeftTee=22A3,LeftTeeArrow=21A4,LeftTeeVector=295A,"
+    "LeftTriangle=22B2,LeftTriangleBar=29CF,LeftTriangleEqual=22B4,"
+    "LeftUpDownVector=2951,LeftUpTeeVector=2960,LeftUpVector=21BF,"
+    "LeftUpVectorBar=2958,LeftVector=21BC,LeftVectorBar=2952,Leftarrow=21D0,"
+    "Leftrightarrow=21D4,LessEqualGreater=22DA,LessFullEqual=2266,"
+    "LessGreater=2276,LessLess=2AA1,LessSlantEqual=2A7D,LessTilde=2272,"
+    "Lfr=1D50F,Ll=22D8,Lleftarrow=21DA,Lmidot=13F,LongLeftArrow=27F5,"
+    "LongLeftRightArrow=27F7,LongRightArrow=27F6,Longleftarrow=27F8,"
+    "Longleftrightarrow=27FA,Longrightarrow=27F9,Lopf=1D543,"
+    "LowerLeftArrow=2199,LowerRightArrow=2198,Lscr=2112,Lsh=21B0,Lstrok=141,"
+    "Lt=226A,Map=2905,Mcy=41C,MediumSpace=205F,Mellintrf=2133,Mfr=1D510,"
+    "MinusPlus=2213,Mopf=1D544,Mscr=2133,Mu=39C,NJcy=40A,Nacute=143,Ncaron=147,"
+    "Ncedil=145,Ncy=41D,NegativeMediumSpace=200B,NegativeThickSpace=200B,"
+    "NegativeThinSpace=200B,NegativeVeryThinSpace=200B,"
+    "NestedGreaterGreater=226B,NestedLessLess=226A,NewLine=A,Nfr=1D511,"
+    "NoBreak=2060,NonBreakingSpace=A0,Nopf=2115,Not=2AEC,NotCongruent=2262,"
+    "NotCupCap=226D,NotDoubleVerticalBar=2226,NotElement=2209,NotEqual=2260,"
+    "NotEqualTilde=2242+338,NotExists=2204,NotGreater=226F,"
+    "NotGreaterEqual=2271,NotGreaterFullEqual=2267+338,"
+    "NotGreaterGreater=226B+338,NotGreaterLess=2279,"
+    "NotGreaterSlantEqual=2A7E+338,NotGreaterTilde=2275,"
+    "NotHumpDownHump=224E+338,NotHumpEqual=224F+338,NotLeftTriangle=22EA,"
+    "NotLeftTriangleBar=29CF+338,NotLeftTriangleEqual=22EC,NotLess=226E,"
+    "NotLessEqual=2270,NotLessGreater=2278,NotLessLess=226A+338,"
+    "NotLessSlantEqual=2A7D+338,NotLessTilde=2274,"
+    "NotNestedGreaterGreater=2AA2+338,NotNestedLessLess=2AA1+338,"
+    "NotPrecedes=2280,NotPrecedesEqual=2AAF+338,NotPrecedesSlantEqual=22E0,"
+    "NotReverseElement=220C,NotRightTriangle=22EB,NotRightTriangleBar=29D0+338,"
+    "NotRightTriangleEqual=22ED,NotSquareSubset=228F+338,"
+    "NotSquareSubsetEqual=22E2,NotSquareSuperset=2290+338,"
+    "NotSquareSupersetEqual=22E3,NotSubset=2282+20D2,NotSubsetEqual=2288,"
+    "NotSucceeds=2281,NotSucceedsEqual=2AB0+338,NotSucceedsSlantEqual=22E1,"
+    "NotSucceedsTilde=227F+338,NotSuperset=2283+20D2,NotSupersetEqual=2289,"
+    "NotTilde=2241,NotTildeEqual=2244,NotTildeFullEqual=2247,"
+    "NotTildeTilde=2249,NotVerticalBar=2224,Nscr=1D4A9,Ntilde=D1,Nu=39D,"
+    "OElig=152,Oacute=D3,Ocirc=D4,Ocy=41E,Odblac=150,Ofr=1D512,Ograve=D2,"
+    "Omacr=14C,Omega=3A9,Omicron=39F,Oopf=1D546,OpenCurlyDoubleQuote=201C,"
+    "OpenCurlyQuote=2018,Or=2A54,Oscr=1D4AA,Oslash=D8,Otilde=D5,Otimes=2A37,"
+    "Ouml=D6,OverBar=203E,OverBrace=23DE,OverBracket=23B4,OverParenthesis=23DC,"
+    "PartialD=2202,Pcy=41F,Pfr=1D513,Phi=3A6,Pi=3A0,PlusMinus=B1,"
+    "Poincareplane=210C,Popf=2119,Pr=2ABB,Precedes=227A,PrecedesEqual=2AAF,"
+    "PrecedesSlantEqual=227C,PrecedesTilde=227E,Prime=2033,Product=220F,"
+    "Proportion=2237,Proportional=221D,Pscr=1D4AB,Psi=3A8,QUOT=22,Qfr=1D514,"
+    "Qopf=211A,Qscr=1D4AC,RBarr=2910,REG=AE,Racute=154,Rang=27EB,Rarr=21A0,"
+    "Rarrtl=2916,Rcaron=158,Rcedil=156,Rcy=420,Re=211C,ReverseElement=220B,"
+    "ReverseEquilibrium=21CB,ReverseUpEquilibrium=296F,Rfr=211C,Rho=3A1,"
+    "RightAngleBracket=27E9,RightArrow=2192,RightArrowBar=21E5,"
+    "RightArrowLeftArrow=21C4,RightCeiling=2309,RightDoubleBracket=27E7,"
+    "RightDownTeeVector=295D,RightDownVector=21C2,RightDownVectorBar=2955,"
+    "RightFloor=230B,RightTee=22A2,RightTeeArrow=21A6,RightTeeVector=295B,"
+    "RightTriangle=22B3,RightTriangleBar=29D0,RightTriangleEqual=22B5,"
+    "RightUpDownVector=294F,RightUpTeeVector=295C,RightUpVector=21BE,"
+    "RightUpVectorBar=2954,RightVector=21C0,RightVectorBar=2953,"
+    "Rightarrow=21D2,Ropf=211D,RoundImplies=2970,Rrightarrow=21DB,Rscr=211B,"
+    "Rsh=21B1,RuleDelayed=29F4,SHCHcy=429,SHcy=428,SOFTcy=42C,Sacute=15A,"
+    "Sc=2ABC,Scaron=160,Scedil=15E,Scirc=15C,Scy=421,Sfr=1D516,"
+    "ShortDownArrow=2193,ShortLeftArrow=2190,ShortRightArrow=2192,"
+    "ShortUpArrow=2191,Sigma=3A3,SmallCircle=2218,Sopf=1D54A,Sqrt=221A,"
+    "Square=25A1,SquareIntersection=2293,SquareSubset=228F,"
+    "SquareSubsetEqual=2291,SquareSuperset=2290,SquareSupersetEqual=2292,"
+    "SquareUnion=2294,Sscr=1D4AE,Star=22C6,Sub=22D0,Subset=22D0,"
+    "SubsetEqual=2286,Succeeds=227B,SucceedsEqual=2AB0,SucceedsSlantEqual=227D,"
+    "SucceedsTilde=227F,SuchThat=220B,Sum=2211,Sup=22D1,Superset=2283,"
+    "SupersetEqual=2287,Supset=22D1,THORN=DE,TRADE=2122,TSHcy=40B,TScy=426,"
+    "Tab=9,Tau=3A4,Tcaron=164,Tcedil=162,Tcy=422,Tfr=1D517,Therefore=2234,"
+    "Theta=398,ThickSpace=205F+200A,ThinSpace=2009,Tilde=223C,TildeEqual=2243,"
+    "TildeFullEqual=2245,TildeTilde=2248,Topf=1D54B,TripleDot=20DB,Tscr=1D4AF,"
+    "Tstrok=166,Uacute=DA,Uarr=219F,Uarrocir=2949,Ubrcy=40E,Ubreve=16C,"
+    "Ucirc=DB,Ucy=423,Udblac=170,Ufr=1D518,Ugrave=D9,Umacr=16A,UnderBar=5F,"
+    "UnderBrace=23DF,UnderBracket=23B5,UnderParenthesis=23DD,Union=22C3,"
+    "UnionPlus=228E,Uogon=172,Uopf=1D54C,UpArrow=2191,UpArrowBar=2912,"
+    "UpArrowDownArrow=21C5,UpDownArrow=2195,UpEquilibrium=296E,UpTee=22A5,"
+    "UpTeeArrow=21A5,Uparrow=21D1,Updownarrow=21D5,UpperLeftArrow=2196,"
+    "UpperRightArrow=2197,Upsi=3D2,Upsilon=3A5,Uring=16E,Uscr=1D4B0,Utilde=168,"
+    "Uuml=DC,VDash=22AB,Vbar=2AEB,Vcy=412,Vdash=22A9,Vdashl=2AE6,Vee=22C1,"
+    "Verbar=2016,Vert=2016,VerticalBar=2223,VerticalLine=7C,"
+    "VerticalSeparator=2758,VerticalTilde=2240,VeryThinSpace=200A,Vfr=1D519,"
+    "Vopf=1D54D,Vscr=1D4B1,Vvdash=22AA,Wcirc=174,Wedge=22C0,Wfr=1D51A,"
+    "Wopf=1D54E,Wscr=1D4B2,Xfr=1D51B,Xi=39E,Xopf=1D54F,Xscr=1D4B3,YAcy=42F,"
+    "YIcy=407,YUcy=42E,Yacute=DD,Ycirc=176,Ycy=42B,Yfr=1D51C,Yopf=1D550,"
+    "Yscr=1D4B4,Yuml=178,ZHcy=416,Zacute=179,Zcaron=17D,Zcy=417,Zdot=17B,"
+    "ZeroWidthSpace=200B,Zeta=396,Zfr=2128,Zopf=2124,Zscr=1D4B5,aacute=E1,"
+    "abreve=103,ac=223E,acE=223E+333,acd=223F,acirc=E2,acute=B4,acy=430,"
+    "aelig=E6,af=2061,afr=1D51E,agrave=E0,alefsym=2135,aleph=2135,alpha=3B1,"
+    "amacr=101,amalg=2A3F,amp=26,and=2227,andand=2A55,andd=2A5C,andslope=2A58,"
+    "andv=2A5A,ang=2220,ange=29A4,angle=2220,angmsd=2221,angmsdaa=29A8,"
+    "angmsdab=29A9,angmsdac=29AA,angmsdad=29AB,angmsdae=29AC,angmsdaf=29AD,"
+    "angmsdag=29AE,angmsdah=29AF,angrt=221F,angrtvb=22BE,angrtvbd=299D,"
+    "angsph=2222,angst=C5,angzarr=237C,aogon=105,aopf=1D552,ap=2248,apE=2A70,"
+    "apacir=2A6F,ape=224A,apid=224B,apos=27,approx=2248,approxeq=224A,aring=E5,"
+    "ascr=1D4B6,ast=2A,asymp=2248,asympeq=224D,atilde=E3,auml=E4,awconint=2233,"
+    "awint=2A11,bNot=2AED,backcong=224C,backepsilon=3F6,backprime=2035,"
+    "backsim=223D,backsimeq=22CD,barvee=22BD,barwed=2305,barwedge=2305,"
+    "bbrk=23B5,bbrktbrk=23B6,bcong=224C,bcy=431,bdquo=201E,becaus=2235,"
+    "because=2235,bemptyv=29B0,bepsi=3F6,bernou=212C,beta=3B2,beth=2136,"
+    "between=226C,bfr=1D51F,bigcap=22C2,bigcirc=25EF,bigcup=22C3,bigodot=2A00,"
+    "bigoplus=2A01,bigotimes=2A02,bigsqcup=2A06,bigstar=2605,"
+    "bigtriangledown=25BD,bigtriangleup=25B3,biguplus=2A04,bigvee=22C1,"
+    "bigwedge=22C0,bkarow=290D,blacklozenge=29EB,blacksquare=25AA,"
+    "blacktriangle=25B4,blacktriangledown=25BE,blacktriangleleft=25C2,"
+    "blacktriangleright=25B8,blank=2423,blk12=2592,blk14=2591,blk34=2593,"
+    "block=2588,bne=3D+20E5,bnequiv=2261+20E5,bnot=2310,bopf=1D553,bot=22A5,"
+    "bottom=22A5,bowtie=22C8,boxDL=2557,boxDR=2554,boxDl=2556,boxDr=2553,"
+    "boxH=2550,boxHD=2566,boxHU=2569,boxHd=2564,boxHu=2567,boxUL=255D,"
+    "boxUR=255A,boxUl=255C,boxUr=2559,boxV=2551,boxVH=256C,boxVL=2563,"
+    "boxVR=2560,boxVh=256B,boxVl=2562,boxVr=255F,boxbox=29C9,boxdL=2555,"
+    "boxdR=2552,boxdl=2510,boxdr=250C,boxh=2500,boxhD=2565,boxhU=2568,"
+    "boxhd=252C,boxhu=2534,boxminus=229F,boxplus=229E,boxtimes=22A0,boxuL=255B,"
+    "boxuR=2558,boxul=2518,boxur=2514,boxv=2502,boxvH=256A,boxvL=2561,"
+    "boxvR=255E,boxvh=253C,boxvl=2524,boxvr=251C,bprime=2035,breve=2D8,"
+    "brvbar=A6,bscr=1D4B7,bsemi=204F,bsim=223D,bsime=22CD,bsol=5C,bsolb=29C5,"
+    "bsolhsub=27C8,bull=2022,bullet=2022,bump=224E,bumpE=2AAE,bumpe=224F,"
+    "bumpeq=224F,cacute=107,cap=2229,capand=2A44,capbrcup=2A49,capcap=2A4B,"
+    "capcup=2A47,capdot=2A40,caps=2229+FE00,caret=2041,caron=2C7,ccaps=2A4D,"
+    "ccaron=10D,ccedil=E7,ccirc=109,ccups=2A4C,ccupssm=2A50,cdot=10B,cedil=B8,"
+    "cemptyv=29B2,cent=A2,centerdot=B7,cfr=1D520,chcy=447,check=2713,"
+    "checkmark=2713,chi=3C7,cir=25CB,cirE=29C3,circ=2C6,circeq=2257,"
+    "circlearrowleft=21BA,circlearrowright=21BB,circledR=AE,circledS=24C8,"
+    "circledast=229B,circledcirc=229A,circleddash=229D,cire=2257,cirfnint=2A10,"
+    "cirmid=2AEF,cirscir=29C2,clubs=2663,clubsuit=2663,colon=3A,colone=2254,"
+    "coloneq=2254,comma=2C,commat=40,comp=2201,compfn=2218,complement=2201,"
+    "complexes=2102,cong=2245,congdot=2A6D,conint=222E,copf=1D554,coprod=2210,"
+    "copy=A9,copysr=2117,crarr=21B5,cross=2717,cscr=1D4B8,csub=2ACF,csube=2AD1,"
+    "csup=2AD0,csupe=2AD2,ctdot=22EF,cudarrl=2938,cudarrr=2935,cuepr=22DE,"
+    "cuesc=22DF,cularr=21B6,cularrp=293D,cup=222A,cupbrcap=2A48,cupcap=2A46,"
+    "cupcup=2A4A,cupdot=228D,cupor=2A45,cups=222A+FE00,curarr=21B7,"
+    "curarrm=293C,curlyeqprec=22DE,curlyeqsucc=22DF,curlyvee=22CE,"
+    "curlywedge=22CF,curren=A4,curvearrowleft=21B6,curvearrowright=21B7,"
+    "cuvee=22CE,cuwed=22CF,cwconint=2232,cwint=2231,cylcty=232D,dArr=21D3,"
+    "dHar=2965,dagger=2020,daleth=2138,darr=2193,dash=2010,dashv=22A3,"
+    "dbkarow=290F,dblac=2DD,dcaron=10F,dcy=434,dd=2146,ddagger=2021,ddarr=21CA,"
+    "ddotseq=2A77,deg=B0,delta=3B4,demptyv=29B1,dfisht=297F,dfr=1D521,"
+    "dharl=21C3,dharr=21C2,diam=22C4,diamond=22C4,diamondsuit=2666,diams=2666,"
+    "die=A8,digamma=3DD,disin=22F2,div=F7,divide=F7,divideontimes=22C7,"
+    "divonx=22C7,djcy=452,dlcorn=231E,dlcrop=230D,dollar=24,dopf=1D555,dot=2D9,"
+    "doteq=2250,doteqdot=2251,dotminus=2238,dotplus=2214,dotsquare=22A1,"
+    "doublebarwedge=2306,downarrow=2193,downdownarrows=21CA,"
+    "downharpoonleft=21C3,downharpoonright=21C2,drbkarow=2910,drcorn=231F,"
+    "drcrop=230C,dscr=1D4B9,dscy=455,dsol=29F6,dstrok=111,dtdot=22F1,dtri=25BF,"
+    "dtrif=25BE,duarr=21F5,duhar=296F,dwangle=29A6,dzcy=45F,dzigrarr=27FF,"
+    "eDDot=2A77,eDot=2251,eacute=E9,easter=2A6E,ecaron=11B,ecir=2256,ecirc=EA,"
+    "ecolon=2255,ecy=44D,edot=117,ee=2147,efDot=2252,efr=1D522,eg=2A9A,"
+    "egrave=E8,egs=2A96,egsdot=2A98,el=2A99,elinters=23E7,ell=2113,els=2A95,"
+    "elsdot=2A97,emacr=113,empty=2205,emptyset=2205,emptyv=2205,emsp=2003,"
+    "emsp13=2004,emsp14=2005,eng=14B,ensp=2002,eogon=119,eopf=1D556,epar=22D5,"
+    "eparsl=29E3,eplus=2A71,epsi=3B5,epsilon=3B5,epsiv=3F5,eqcirc=2256,"
+    "eqcolon=2255,eqsim=2242,eqslantgtr=2A96,eqslantless=2A95,equals=3D,"
+    "equest=225F,equiv=2261,equivDD=2A78,eqvparsl=29E5,erDot=2253,erarr=2971,"
+    "escr=212F,esdot=2250,esim=2242,eta=3B7,eth=F0,euml=EB,euro=20AC,excl=21,"
+    "exist=2203,expectation=2130,exponentiale=2147,fallingdotseq=2252,fcy=444,"
+    "female=2640,ffilig=FB03,fflig=FB00,ffllig=FB04,ffr=1D523,filig=FB01,"
+    "fjlig=66+6A,flat=266D,fllig=FB02,fltns=25B1,fnof=192,fopf=1D557,"
+    "forall=2200,fork=22D4,forkv=2AD9,fpartint=2A0D,frac12=BD,frac13=2153,"
+    "frac14=BC,frac15=2155,frac16=2159,frac18=215B,frac23=2154,frac25=2156,"
+    "frac34=BE,frac35=2157,frac38=215C,frac45=2158,frac56=215A,frac58=215D,"
+    "frac78=215E,frasl=2044,frown=2322,fscr=1D4BB,gE=2267,gEl=2A8C,gacute=1F5,"
+    "gamma=3B3,gammad=3DD,gap=2A86,gbreve=11F,gcirc=11D,gcy=433,gdot=121,"
+    "ge=2265,gel=22DB,geq=2265,geqq=2267,geqslant=2A7E,ges=2A7E,gescc=2AA9,"
+    "gesdot=2A80,gesdoto=2A82,gesdotol=2A84,gesl=22DB+FE00,gesles=2A94,"
+    "gfr=1D524,gg=226B,ggg=22D9,gimel=2137,gjcy=453,gl=2277,glE=2A92,gla=2AA5,"
+    "glj=2AA4,gnE=2269,gnap=2A8A,gnapprox=2A8A,gne=2A88,gneq=2A88,gneqq=2269,"
+    "gnsim=22E7,gopf=1D558,grave=60,gscr=210A,gsim=2273,gsime=2A8E,gsiml=2A90,"
+    "gt=3E,gtcc=2AA7,gtcir=2A7A,gtdot=22D7,gtlPar=2995,gtquest=2A7C,"
+    "gtrapprox=2A86,gtrarr=2978,gtrdot=22D7,gtreqless=22DB,gtreqqless=2A8C,"
+    "gtrless=2277,gtrsim=2273,gvertneqq=2269+FE00,gvnE=2269+FE00,hArr=21D4,"
+    "hairsp=200A,half=BD,hamilt=210B,hardcy=44A,harr=2194,harrcir=2948,"
+    "harrw=21AD,hbar=210F,hcirc=125,hearts=2665,heartsuit=2665,hellip=2026,"
+    "hercon=22B9,hfr=1D525,hksearow=2925,hkswarow=2926,hoarr=21FF,homtht=223B,"
+    "hookleftarrow=21A9,hookrightarrow=21AA,hopf=1D559,horbar=2015,hscr=1D4BD,"
+    "hslash=210F,hstrok=127,hybull=2043,hyphen=2010,iacute=ED,ic=2063,icirc=EE,"
+    "icy=438,iecy=435,iexcl=A1,iff=21D4,ifr=1D526,igrave=EC,ii=2148,"
+    "iiiint=2A0C,iiint=222D,iinfin=29DC,iiota=2129,ijlig=133,imacr=12B,"
+    "image=2111,imagline=2110,imagpart=2111,imath=131,imof=22B7,imped=1B5,"
+    "in=2208,incare=2105,infin=221E,infintie=29DD,inodot=131,int=222B,"
+    "intcal=22BA,integers=2124,intercal=22BA,intlarhk=2A17,intprod=2A3C,"
+    "iocy=451,iogon=12F,iopf=1D55A,iota=3B9,iprod=2A3C,iquest=BF,iscr=1D4BE,"
+    "isin=2208,isinE=22F9,isindot=22F5,isins=22F4,isinsv=22F3,isinv=2208,"
+    "it=2062,itilde=129,iukcy=456,iuml=EF,jcirc=135,jcy=439,jfr=1D527,"
+    "jmath=237,jopf=1D55B,jscr=1D4BF,jsercy=458,jukcy=454,kappa=3BA,kappav=3F0,"
+    "kcedil=137,kcy=43A,kfr=1D528,kgreen=138,khcy=445,kjcy=45C,kopf=1D55C,"
+    "kscr=1D4C0,lAarr=21DA,lArr=21D0,lAtail=291B,lBarr=290E,lE=2266,lEg=2A8B,"
+    "lHar=2962,lacute=13A,laemptyv=29B4,lagran=2112,lambda=3BB,lang=27E8,"
+    "langd=2991,langle=27E8,lap=2A85,laquo=AB,larr=2190,larrb=21E4,"
+    "larrbfs=291F,larrfs=291D,larrhk=21A9,larrlp=21AB,larrpl=2939,larrsim=2973,"
+    "larrtl=21A2,lat=2AAB,latail=2919,late=2AAD,lates=2AAD+FE00,lbarr=290C,"
+    "lbbrk=2772,lbrace=7B,lbrack=5B,lbrke=298B,lbrksld=298F,lbrkslu=298D,"
+    "lcaron=13E,lcedil=13C,lceil=2308,lcub=7B,lcy=43B,ldca=2936,ldquo=201C,"
+    "ldquor=201E,ldrdhar=2967,ldrushar=294B,ldsh=21B2,le=2264,leftarrow=2190,"
+    "leftarrowtail=21A2,leftharpoondown=21BD,leftharpoonup=21BC,"
+    "leftleftarrows=21C7,leftrightarrow=2194,leftrightarrows=21C6,"
+    "leftrightharpoons=21CB,leftrightsquigarrow=21AD,leftthreetimes=22CB,"
+    "leg=22DA,leq=2264,leqq=2266,leqslant=2A7D,les=2A7D,lescc=2AA8,lesdot=2A7F,"
+    "lesdoto=2A81,lesdotor=2A83,lesg=22DA+FE00,lesges=2A93,lessapprox=2A85,"
+    "lessdot=22D6,lesseqgtr=22DA,lesseqqgtr=2A8B,lessgtr=2276,lesssim=2272,"
+    "lfisht=297C,lfloor=230A,lfr=1D529,lg=2276,lgE=2A91,lhard=21BD,lharu=21BC,"
+    "lharul=296A,lhblk=2584,ljcy=459,ll=226A,llarr=21C7,llcorner=231E,"
+    "llhard=296B,lltri=25FA,lmidot=140,lmoust=23B0,lmoustache=23B0,lnE=2268,"
+    "lnap=2A89,lnapprox=2A89,lne=2A87,lneq=2A87,lneqq=2268,lnsim=22E6,"
+    "loang=27EC,loarr=21FD,lobrk=27E6,longleftarrow=27F5,"
+    "longleftrightarrow=27F7,longmapsto=27FC,longrightarrow=27F6,"
+    "looparrowleft=21AB,looparrowright=21AC,lopar=2985,lopf=1D55D,loplus=2A2D,"
+    "lotimes=2A34,lowast=2217,lowbar=5F,loz=25CA,lozenge=25CA,lozf=29EB,"
+    "lpar=28,lparlt=2993,lrarr=21C6,lrcorner=231F,lrhar=21CB,lrhard=296D,"
+    "lrm=200E,lrtri=22BF,lsaquo=2039,lscr=1D4C1,lsh=21B0,lsim=2272,lsime=2A8D,"
+    "lsimg=2A8F,lsqb=5B,lsquo=2018,lsquor=201A,lstrok=142,lt=3C,ltcc=2AA6,"
+    "ltcir=2A79,ltdot=22D6,lthree=22CB,ltimes=22C9,ltlarr=2976,ltquest=2A7B,"
+    "ltrPar=2996,ltri=25C3,ltrie=22B4,ltrif=25C2,lurdshar=294A,luruhar=2966,"
+    "lvertneqq=2268+FE00,lvnE=2268+FE00,mDDot=223A,macr=AF,male=2642,malt=2720,"
+    "maltese=2720,map=21A6,mapsto=21A6,mapstodown=21A7,mapstoleft=21A4,"
+    "mapstoup=21A5,marker=25AE,mcomma=2A29,mcy=43C,mdash=2014,"
+    "measuredangle=2221,mfr=1D52A,mho=2127,micro=B5,mid=2223,midast=2A,"
+    "midcir=2AF0,middot=B7,minus=2212,minusb=229F,minusd=2238,minusdu=2A2A,"
+    "mlcp=2ADB,mldr=2026,mnplus=2213,models=22A7,mopf=1D55E,mp=2213,mscr=1D4C2,"
+    "mstpos=223E,mu=3BC,multimap=22B8,mumap=22B8,nGg=22D9+338,nGt=226B+20D2,"
+    "nGtv=226B+338,nLeftarrow=21CD,nLeftrightarrow=21CE,nLl=22D8+338,"
+    "nLt=226A+20D2,nLtv=226A+338,nRightarrow=21CF,nVDash=22AF,nVdash=22AE,"
+    "nabla=2207,nacute=144,nang=2220+20D2,nap=2249,napE=2A70+338,"
+    "napid=224B+338,napos=149,napprox=2249,natur=266E,natural=266E,"
+    "naturals=2115,nbsp=A0,nbump=224E+338,nbumpe=224F+338,ncap=2A43,ncaron=148,"
+    "ncedil=146,ncong=2247,ncongdot=2A6D+338,ncup=2A42,ncy=43D,ndash=2013,"
+    "ne=2260,neArr=21D7,nearhk=2924,nearr=2197,nearrow=2197,nedot=2250+338,"
+    "nequiv=2262,nesear=2928,nesim=2242+338,nexist=2204,nexists=2204,nfr=1D52B,"
+    "ngE=2267+338,nge=2271,ngeq=2271,ngeqq=2267+338,ngeqslant=2A7E+338,"
+    "nges=2A7E+338,ngsim=2275,ngt=226F,ngtr=226F,nhArr=21CE,nharr=21AE,"
+    "nhpar=2AF2,ni=220B,nis=22FC,nisd=22FA,niv=220B,njcy=45A,nlArr=21CD,"
+    "nlE=2266+338,nlarr=219A,nldr=2025,nle=2270,nleftarrow=219A,"
+    "nleftrightarrow=21AE,nleq=2270,nleqq=2266+338,nleqslant=2A7D+338,"
+    "nles=2A7D+338,nless=226E,nlsim=2274,nlt=226E,nltri=22EA,nltrie=22EC,"
+    "nmid=2224,nopf=1D55F,not=AC,notin=2209,notinE=22F9+338,notindot=22F5+338,"
+    "notinva=2209,notinvb=22F7,notinvc=22F6,notni=220C,notniva=220C,"
+    "notnivb=22FE,notnivc=22FD,npar=2226,nparallel=2226,nparsl=2AFD+20E5,"
+    "npart=2202+338,npolint=2A14,npr=2280,nprcue=22E0,npre=2AAF+338,nprec=2280,"
+    "npreceq=2AAF+338,nrArr=21CF,nrarr=219B,nrarrc=2933+338,nrarrw=219D+338,"
+    "nrightarrow=219B,nrtri=22EB,nrtrie=22ED,nsc=2281,nsccue=22E1,"
+    "nsce=2AB0+338,nscr=1D4C3,nshortmid=2224,nshortparallel=2226,nsim=2241,"
+    "nsime=2244,nsimeq=2244,nsmid=2224,nspar=2226,nsqsube=22E2,nsqsupe=22E3,"
+    "nsub=2284,nsubE=2AC5+338,nsube=2288,nsubset=2282+20D2,nsubseteq=2288,"
+    "nsubseteqq=2AC5+338,nsucc=2281,nsucceq=2AB0+338,nsup=2285,nsupE=2AC6+338,"
+    "nsupe=2289,nsupset=2283+20D2,nsupseteq=2289,nsupseteqq=2AC6+338,ntgl=2279,"
+    "ntilde=F1,ntlg=2278,ntriangleleft=22EA,ntrianglelefteq=22EC,"
+    "ntriangleright=22EB,ntrianglerighteq=22ED,nu=3BD,num=23,numero=2116,"
+    "numsp=2007,nvDash=22AD,nvHarr=2904,nvap=224D+20D2,nvdash=22AC,"
+    "nvge=2265+20D2,nvgt=3E+20D2,nvinfin=29DE,nvlArr=2902,nvle=2264+20D2,"
+    "nvlt=3C+20D2,nvltrie=22B4+20D2,nvrArr=2903,nvrtrie=22B5+20D2,"
+    "nvsim=223C+20D2,nwArr=21D6,nwarhk=2923,nwarr=2196,nwarrow=2196,"
+    "nwnear=2927,oS=24C8,oacute=F3,oast=229B,ocir=229A,ocirc=F4,ocy=43E,"
+    "odash=229D,odblac=151,odiv=2A38,odot=2299,odsold=29BC,oelig=153,"
+    "ofcir=29BF,ofr=1D52C,ogon=2DB,ograve=F2,ogt=29C1,ohbar=29B5,ohm=3A9,"
+    "oint=222E,olarr=21BA,olcir=29BE,olcross=29BB,oline=203E,olt=29C0,"
+    "omacr=14D,omega=3C9,omicron=3BF,omid=29B6,ominus=2296,oopf=1D560,"
+    "opar=29B7,operp=29B9,oplus=2295,or=2228,orarr=21BB,ord=2A5D,order=2134,"
+    "orderof=2134,ordf=AA,ordm=BA,origof=22B6,oror=2A56,orslope=2A57,orv=2A5B,"
+    "oscr=2134,oslash=F8,osol=2298,otilde=F5,otimes=2297,otimesas=2A36,ouml=F6,"
+    "ovbar=233D,par=2225,para=B6,parallel=2225,parsim=2AF3,parsl=2AFD,"
+    "part=2202,pcy=43F,percnt=25,period=2E,permil=2030,perp=22A5,pertenk=2031,"
+    "pfr=1D52D,phi=3C6,phiv=3D5,phmmat=2133,phone=260E,pi=3C0,pitchfork=22D4,"
+    "piv=3D6,planck=210F,planckh=210E,plankv=210F,plus=2B,plusacir=2A23,"
+    "plusb=229E,pluscir=2A22,plusdo=2214,plusdu=2A25,pluse=2A72,plusmn=B1,"
+    "plussim=2A26,plustwo=2A27,pm=B1,pointint=2A15,popf=1D561,pound=A3,pr=227A,"
+    "prE=2AB3,prap=2AB7,prcue=227C,pre=2AAF,prec=227A,precapprox=2AB7,"
+    "preccurlyeq=227C,preceq=2AAF,precnapprox=2AB9,precneqq=2AB5,precnsim=22E8,"
+    "precsim=227E,prime=2032,primes=2119,prnE=2AB5,prnap=2AB9,prnsim=22E8,"
+    "prod=220F,profalar=232E,profline=2312,profsurf=2313,prop=221D,propto=221D,"
+    "prsim=227E,prurel=22B0,pscr=1D4C5,psi=3C8,puncsp=2008,qfr=1D52E,qint=2A0C,"
+    "qopf=1D562,qprime=2057,qscr=1D4C6,quaternions=210D,quatint=2A16,quest=3F,"
+    "questeq=225F,quot=22,rAarr=21DB,rArr=21D2,rAtail=291C,rBarr=290F,"
+    "rHar=2964,race=223D+331,racute=155,radic=221A,raemptyv=29B3,rang=27E9,"
+    "rangd=2992,range=29A5,rangle=27E9,raquo=BB,rarr=2192,rarrap=2975,"
+    "rarrb=21E5,rarrbfs=2920,rarrc=2933,rarrfs=291E,rarrhk=21AA,rarrlp=21AC,"
+    "rarrpl=2945,rarrsim=2974,rarrtl=21A3,rarrw=219D,ratail=291A,ratio=2236,"
+    "rationals=211A,rbarr=290D,rbbrk=2773,rbrace=7D,rbrack=5D,rbrke=298C,"
+    "rbrksld=298E,rbrkslu=2990,rcaron=159,rcedil=157,rceil=2309,rcub=7D,"
+    "rcy=440,rdca=2937,rdldhar=2969,rdquo=201D,rdquor=201D,rdsh=21B3,real=211C,"
+    "realine=211B,realpart=211C,reals=211D,rect=25AD,reg=AE,rfisht=297D,"
+    "rfloor=230B,rfr=1D52F,rhard=21C1,rharu=21C0,rharul=296C,rho=3C1,rhov=3F1,"
+    "rightarrow=2192,rightarrowtail=21A3,rightharpoondown=21C1,"
+    "rightharpoonup=21C0,rightleftarrows=21C4,rightleftharpoons=21CC,"
+    "rightrightarrows=21C9,rightsquigarrow=219D,rightthreetimes=22CC,ring=2DA,"
+    "risingdotseq=2253,rlarr=21C4,rlhar=21CC,rlm=200F,rmoust=23B1,"
+    "rmoustache=23B1,rnmid=2AEE,roang=27ED,roarr=21FE,robrk=27E7,ropar=2986,"
+    "ropf=1D563,roplus=2A2E,rotimes=2A35,rpar=29,rpargt=2994,rppolint=2A12,"
+    "rrarr=21C9,rsaquo=203A,rscr=1D4C7,rsh=21B1,rsqb=5D,rsquo=2019,rsquor=2019,"
+    "rthree=22CC,rtimes=22CA,rtri=25B9,rtrie=22B5,rtrif=25B8,rtriltri=29CE,"
+    "ruluhar=2968,rx=211E,sacute=15B,sbquo=201A,sc=227B,scE=2AB4,scap=2AB8,"
+    "scaron=161,sccue=227D,sce=2AB0,scedil=15F,scirc=15D,scnE=2AB6,scnap=2ABA,"
+    "scnsim=22E9,scpolint=2A13,scsim=227F,scy=441,sdot=22C5,sdotb=22A1,"
+    "sdote=2A66,seArr=21D8,searhk=2925,searr=2198,searrow=2198,sect=A7,semi=3B,"
+    "seswar=2929,setminus=2216,setmn=2216,sext=2736,sfr=1D530,sfrown=2322,"
+    "sharp=266F,shchcy=449,shcy=448,shortmid=2223,shortparallel=2225,shy=AD,"
+    "sigma=3C3,sigmaf=3C2,sigmav=3C2,sim=223C,simdot=2A6A,sime=2243,simeq=2243,"
+    "simg=2A9E,simgE=2AA0,siml=2A9D,simlE=2A9F,simne=2246,simplus=2A24,"
+    "simrarr=2972,slarr=2190,smallsetminus=2216,smashp=2A33,smeparsl=29E4,"
+    "smid=2223,smile=2323,smt=2AAA,smte=2AAC,smtes=2AAC+FE00,softcy=44C,sol=2F,"
+    "solb=29C4,solbar=233F,sopf=1D564,spades=2660,spadesuit=2660,spar=2225,"
+    "sqcap=2293,sqcaps=2293+FE00,sqcup=2294,sqcups=2294+FE00,sqsub=228F,"
+    "sqsube=2291,sqsubset=228F,sqsubseteq=2291,sqsup=2290,sqsupe=2292,"
+    "sqsupset=2290,sqsupseteq=2292,squ=25A1,square=25A1,squarf=25AA,squf=25AA,"
+    "srarr=2192,sscr=1D4C8,ssetmn=2216,ssmile=2323,sstarf=22C6,star=2606,"
+    "starf=2605,straightepsilon=3F5,straightphi=3D5,strns=AF,sub=2282,"
+    "subE=2AC5,subdot=2ABD,sube=2286,subedot=2AC3,submult=2AC1,subnE=2ACB,"
+    "subne=228A,subplus=2ABF,subrarr=2979,subset=2282,subseteq=2286,"
+    "subseteqq=2AC5,subsetneq=228A,subsetneqq=2ACB,subsim=2AC7,subsub=2AD5,"
+    "subsup=2AD3,succ=227B,succapprox=2AB8,succcurlyeq=227D,succeq=2AB0,"
+    "succnapprox=2ABA,succneqq=2AB6,succnsim=22E9,succsim=227F,sum=2211,"
+    "sung=266A,sup=2283,sup1=B9,sup2=B2,sup3=B3,supE=2AC6,supdot=2ABE,"
+    "supdsub=2AD8,supe=2287,supedot=2AC4,suphsol=27C9,suphsub=2AD7,"
+    "suplarr=297B,supmult=2AC2,supnE=2ACC,supne=228B,supplus=2AC0,supset=2283,"
+    "supseteq=2287,supseteqq=2AC6,supsetneq=228B,supsetneqq=2ACC,supsim=2AC8,"
+    "supsub=2AD4,supsup=2AD6,swArr=21D9,swarhk=2926,swarr=2199,swarrow=2199,"
+    "swnwar=292A,szlig=DF,target=2316,tau=3C4,tbrk=23B4,tcaron=165,tcedil=163,"
+    "tcy=442,tdot=20DB,telrec=2315,tfr=1D531,there4=2234,therefore=2234,"
+    "theta=3B8,thetasym=3D1,thetav=3D1,thickapprox=2248,thicksim=223C,"
+    "thinsp=2009,thkap=2248,thksim=223C,thorn=FE,tilde=2DC,times=D7,"
+    "timesb=22A0,timesbar=2A31,timesd=2A30,tint=222D,toea=2928,top=22A4,"
+    "topbot=2336,topcir=2AF1,topf=1D565,topfork=2ADA,tosa=2929,tprime=2034,"
+    "trade=2122,triangle=25B5,triangledown=25BF,triangleleft=25C3,"
+    "trianglelefteq=22B4,triangleq=225C,triangleright=25B9,"
+    "trianglerighteq=22B5,tridot=25EC,trie=225C,triminus=2A3A,triplus=2A39,"
+    "trisb=29CD,tritime=2A3B,trpezium=23E2,tscr=1D4C9,tscy=446,tshcy=45B,"
+    "tstrok=167,twixt=226C,twoheadleftarrow=219E,twoheadrightarrow=21A0,"
+    "uArr=21D1,uHar=2963,uacute=FA,uarr=2191,ubrcy=45E,ubreve=16D,ucirc=FB,"
+    "ucy=443,udarr=21C5,udblac=171,udhar=296E,ufisht=297E,ufr=1D532,ugrave=F9,"
+    "uharl=21BF,uharr=21BE,uhblk=2580,ulcorn=231C,ulcorner=231C,ulcrop=230F,"
+    "ultri=25F8,umacr=16B,uml=A8,uogon=173,uopf=1D566,uparrow=2191,"
+    "updownarrow=2195,upharpoonleft=21BF,upharpoonright=21BE,uplus=228E,"
+    "upsi=3C5,upsih=3D2,upsilon=3C5,upuparrows=21C8,urcorn=231D,urcorner=231D,"
+    "urcrop=230E,uring=16F,urtri=25F9,uscr=1D4CA,utdot=22F0,utilde=169,"
+    "utri=25B5,utrif=25B4,uuarr=21C8,uuml=FC,uwangle=29A7,vArr=21D5,vBar=2AE8,"
+    "vBarv=2AE9,vDash=22A8,vangrt=299C,varepsilon=3F5,varkappa=3F0,"
+    "varnothing=2205,varphi=3D5,varpi=3D6,varpropto=221D,varr=2195,varrho=3F1,"
+    "varsigma=3C2,varsubsetneq=228A+FE00,varsubsetneqq=2ACB+FE00,"
+    "varsupsetneq=228B+FE00,varsupsetneqq=2ACC+FE00,vartheta=3D1,"
+    "vartriangleleft=22B2,vartriangleright=22B3,vcy=432,vdash=22A2,vee=2228,"
+    "veebar=22BB,veeeq=225A,vellip=22EE,verbar=7C,vert=7C,vfr=1D533,vltri=22B2,"
+    "vnsub=2282+20D2,vnsup=2283+20D2,vopf=1D567,vprop=221D,vrtri=22B3,"
+    "vscr=1D4CB,vsubnE=2ACB+FE00,vsubne=228A+FE00,vsupnE=2ACC+FE00,"
+    "vsupne=228B+FE00,vzigzag=299A,wcirc=175,wedbar=2A5F,wedge=2227,"
+    "wedgeq=2259,weierp=2118,wfr=1D534,wopf=1D568,wp=2118,wr=2240,wreath=2240,"
+    "wscr=1D4CC,xcap=22C2,xcirc=25EF,xcup=22C3,xdtri=25BD,xfr=1D535,xhArr=27FA,"
+    "xharr=27F7,xi=3BE,xlArr=27F8,xlarr=27F5,xmap=27FC,xnis=22FB,xodot=2A00,"
+    "xopf=1D569,xoplus=2A01,xotime=2A02,xrArr=27F9,xrarr=27F6,xscr=1D4CD,"
+    "xsqcup=2A06,xuplus=2A04,xutri=25B3,xvee=22C1,xwedge=22C0,yacute=FD,"
+    "yacy=44F,ycirc=177,ycy=44B,yen=A5,yfr=1D536,yicy=457,yopf=1D56A,"
+    "yscr=1D4CE,yucy=44E,yuml=FF,zacute=17A,zcaron=17E,zcy=437,zdot=17C,"
+    "zeetrf=2128,zeta=3B6,zfr=1D537,zhcy=436,zigrarr=21DD,zopf=1D56B,"
+    "zscr=1D4CF,zwj=200D,zwnj=200C,";
+
+// A named entity with its text in UTF-8.
+struct EntityRecord {
+  char text[7];
+  uint8_t text_size;
+  uint16_t name;  // Position in kEntityText.
+  uint16_t name_size;
+};
+
+constexpr uint32_t HashEntityName(std::string_view name) {
+  uint32_t hash = 0;
+  for (char c : name) hash = (hash + static_cast<uint8_t>(c)) * 0x9E3779B1;
+  return hash >> 20;
+}
+
+// The entities, and a hash table of their indices with linear probing.
+struct EntityTable {
+  static constexpr uint16_t kFree = UINT16_MAX;
+
+  std::array<EntityRecord, kEntityCount> records;
+  std::array<uint16_t, 4096> slots;
+};
+
+inline constexpr EntityTable kEntityTable = [] {
+  EntityTable table{};
+  for (uint16_t& slot : table.slots) slot = EntityTable::kFree;
+  const char* p = kEntityText;
+  for (uint16_t i = 0; i < kEntityCount; ++i) {
+    EntityRecord& record = table.records[i];
+    record.name = static_cast<uint16_t>(p - kEntityText);
+    while (*p != '=') ++p;
+    record.name_size = static_cast<uint16_t>(p - kEntityText - record.name);
+    while (*p != ',') {
+      uint32_t code = 0;
+      for (++p; *p != ',' && *p != '+'; ++p) {
+        code = code * 16 +
+               static_cast<uint32_t>(*p <= '9' ? *p - '0' : *p - 'A' + 10);
+      }
+      char utf8[4] = {};
+      const uint32_t size = EncodeUtf8(code, utf8);
+      for (uint32_t k = 0; k < size; ++k) {
+        record.text[record.text_size++] = utf8[k];
+      }
+    }
+    ++p;
+    uint32_t slot =
+        HashEntityName({kEntityText + record.name, record.name_size});
+    while (table.slots[slot] != EntityTable::kFree) {
+      slot = (slot + 1) % table.slots.size();
+    }
+    table.slots[slot] = i;
+  }
+  return table;
+}();
+
+inline int FindEntity(std::string_view name) {
+  uint32_t slot = HashEntityName(name);
+  while (kEntityTable.slots[slot] != EntityTable::kFree) {
+    const uint16_t i = kEntityTable.slots[slot];
+    const EntityRecord& record = kEntityTable.records[i];
+    if (name == std::string_view(kEntityText + record.name, record.name_size)) {
+      return i;
+    }
+    slot = (slot + 1) % kEntityTable.slots.size();
+  }
+  return -1;
+}
+
+inline std::string_view EntityText(int index) {
+  const EntityRecord& record = kEntityTable.records[static_cast<size_t>(index)];
+  return {record.text, record.text_size};
+}
+
+// Returns the last entry of a sorted table that starts at or before `code`.
+template <typename Entry, size_t kSize>
+const Entry& FindLastEntry(const Entry (&table)[kSize], uint32_t code) {
+  const Entry* const next = std::upper_bound(
+      std::begin(table) + 1, std::end(table), code,
+      [](uint32_t c, const Entry& entry) { return c < entry.first; });
+  return next[-1];
+}
+
+struct CodePointRange {
+  uint32_t first;
+  uint32_t last;
+};
+
+// Code points outside ASCII with general category P or S (Unicode 15.1).
+inline constexpr CodePointRange kPunctuationRanges[] = {
+    {0xA1, 0xA9},       {0xAB, 0xAC},       {0xAE, 0xB1},
+    {0xB4, 0xB4},       {0xB6, 0xB8},       {0xBB, 0xBB},
+    {0xBF, 0xBF},       {0xD7, 0xD7},       {0xF7, 0xF7},
+    {0x2C2, 0x2C5},     {0x2D2, 0x2DF},     {0x2E5, 0x2EB},
+    {0x2ED, 0x2ED},     {0x2EF, 0x2FF},     {0x375, 0x375},
+    {0x37E, 0x37E},     {0x384, 0x385},     {0x387, 0x387},
+    {0x3F6, 0x3F6},     {0x482, 0x482},     {0x55A, 0x55F},
+    {0x589, 0x58A},     {0x58D, 0x58F},     {0x5BE, 0x5BE},
+    {0x5C0, 0x5C0},     {0x5C3, 0x5C3},     {0x5C6, 0x5C6},
+    {0x5F3, 0x5F4},     {0x606, 0x60F},     {0x61B, 0x61B},
+    {0x61D, 0x61F},     {0x66A, 0x66D},     {0x6D4, 0x6D4},
+    {0x6DE, 0x6DE},     {0x6E9, 0x6E9},     {0x6FD, 0x6FE},
+    {0x700, 0x70D},     {0x7F6, 0x7F9},     {0x7FE, 0x7FF},
+    {0x830, 0x83E},     {0x85E, 0x85E},     {0x888, 0x888},
+    {0x964, 0x965},     {0x970, 0x970},     {0x9F2, 0x9F3},
+    {0x9FA, 0x9FB},     {0x9FD, 0x9FD},     {0xA76, 0xA76},
+    {0xAF0, 0xAF1},     {0xB70, 0xB70},     {0xBF3, 0xBFA},
+    {0xC77, 0xC77},     {0xC7F, 0xC7F},     {0xC84, 0xC84},
+    {0xD4F, 0xD4F},     {0xD79, 0xD79},     {0xDF4, 0xDF4},
+    {0xE3F, 0xE3F},     {0xE4F, 0xE4F},     {0xE5A, 0xE5B},
+    {0xF01, 0xF17},     {0xF1A, 0xF1F},     {0xF34, 0xF34},
+    {0xF36, 0xF36},     {0xF38, 0xF38},     {0xF3A, 0xF3D},
+    {0xF85, 0xF85},     {0xFBE, 0xFC5},     {0xFC7, 0xFCC},
+    {0xFCE, 0xFDA},     {0x104A, 0x104F},   {0x109E, 0x109F},
+    {0x10FB, 0x10FB},   {0x1360, 0x1368},   {0x1390, 0x1399},
+    {0x1400, 0x1400},   {0x166D, 0x166E},   {0x169B, 0x169C},
+    {0x16EB, 0x16ED},   {0x1735, 0x1736},   {0x17D4, 0x17D6},
+    {0x17D8, 0x17DB},   {0x1800, 0x180A},   {0x1940, 0x1940},
+    {0x1944, 0x1945},   {0x19DE, 0x19FF},   {0x1A1E, 0x1A1F},
+    {0x1AA0, 0x1AA6},   {0x1AA8, 0x1AAD},   {0x1B5A, 0x1B6A},
+    {0x1B74, 0x1B7E},   {0x1BFC, 0x1BFF},   {0x1C3B, 0x1C3F},
+    {0x1C7E, 0x1C7F},   {0x1CC0, 0x1CC7},   {0x1CD3, 0x1CD3},
+    {0x1FBD, 0x1FBD},   {0x1FBF, 0x1FC1},   {0x1FCD, 0x1FCF},
+    {0x1FDD, 0x1FDF},   {0x1FED, 0x1FEF},   {0x1FFD, 0x1FFE},
+    {0x2010, 0x2027},   {0x2030, 0x205E},   {0x207A, 0x207E},
+    {0x208A, 0x208E},   {0x20A0, 0x20C0},   {0x2100, 0x2101},
+    {0x2103, 0x2106},   {0x2108, 0x2109},   {0x2114, 0x2114},
+    {0x2116, 0x2118},   {0x211E, 0x2123},   {0x2125, 0x2125},
+    {0x2127, 0x2127},   {0x2129, 0x2129},   {0x212E, 0x212E},
+    {0x213A, 0x213B},   {0x2140, 0x2144},   {0x214A, 0x214D},
+    {0x214F, 0x214F},   {0x218A, 0x218B},   {0x2190, 0x2426},
+    {0x2440, 0x244A},   {0x249C, 0x24E9},   {0x2500, 0x2775},
+    {0x2794, 0x2B73},   {0x2B76, 0x2B95},   {0x2B97, 0x2BFF},
+    {0x2CE5, 0x2CEA},   {0x2CF9, 0x2CFC},   {0x2CFE, 0x2CFF},
+    {0x2D70, 0x2D70},   {0x2E00, 0x2E2E},   {0x2E30, 0x2E5D},
+    {0x2E80, 0x2E99},   {0x2E9B, 0x2EF3},   {0x2F00, 0x2FD5},
+    {0x2FF0, 0x2FFF},   {0x3001, 0x3004},   {0x3008, 0x3020},
+    {0x3030, 0x3030},   {0x3036, 0x3037},   {0x303D, 0x303F},
+    {0x309B, 0x309C},   {0x30A0, 0x30A0},   {0x30FB, 0x30FB},
+    {0x3190, 0x3191},   {0x3196, 0x319F},   {0x31C0, 0x31E3},
+    {0x31EF, 0x31EF},   {0x3200, 0x321E},   {0x322A, 0x3247},
+    {0x3250, 0x3250},   {0x3260, 0x327F},   {0x328A, 0x32B0},
+    {0x32C0, 0x33FF},   {0x4DC0, 0x4DFF},   {0xA490, 0xA4C6},
+    {0xA4FE, 0xA4FF},   {0xA60D, 0xA60F},   {0xA673, 0xA673},
+    {0xA67E, 0xA67E},   {0xA6F2, 0xA6F7},   {0xA700, 0xA716},
+    {0xA720, 0xA721},   {0xA789, 0xA78A},   {0xA828, 0xA82B},
+    {0xA836, 0xA839},   {0xA874, 0xA877},   {0xA8CE, 0xA8CF},
+    {0xA8F8, 0xA8FA},   {0xA8FC, 0xA8FC},   {0xA92E, 0xA92F},
+    {0xA95F, 0xA95F},   {0xA9C1, 0xA9CD},   {0xA9DE, 0xA9DF},
+    {0xAA5C, 0xAA5F},   {0xAA77, 0xAA79},   {0xAADE, 0xAADF},
+    {0xAAF0, 0xAAF1},   {0xAB5B, 0xAB5B},   {0xAB6A, 0xAB6B},
+    {0xABEB, 0xABEB},   {0xFB29, 0xFB29},   {0xFBB2, 0xFBC2},
+    {0xFD3E, 0xFD4F},   {0xFDCF, 0xFDCF},   {0xFDFC, 0xFDFF},
+    {0xFE10, 0xFE19},   {0xFE30, 0xFE52},   {0xFE54, 0xFE66},
+    {0xFE68, 0xFE6B},   {0xFF01, 0xFF0F},   {0xFF1A, 0xFF20},
+    {0xFF3B, 0xFF40},   {0xFF5B, 0xFF65},   {0xFFE0, 0xFFE6},
+    {0xFFE8, 0xFFEE},   {0xFFFC, 0xFFFD},   {0x10100, 0x10102},
+    {0x10137, 0x1013F}, {0x10179, 0x10189}, {0x1018C, 0x1018E},
+    {0x10190, 0x1019C}, {0x101A0, 0x101A0}, {0x101D0, 0x101FC},
+    {0x1039F, 0x1039F}, {0x103D0, 0x103D0}, {0x1056F, 0x1056F},
+    {0x10857, 0x10857}, {0x10877, 0x10878}, {0x1091F, 0x1091F},
+    {0x1093F, 0x1093F}, {0x10A50, 0x10A58}, {0x10A7F, 0x10A7F},
+    {0x10AC8, 0x10AC8}, {0x10AF0, 0x10AF6}, {0x10B39, 0x10B3F},
+    {0x10B99, 0x10B9C}, {0x10EAD, 0x10EAD}, {0x10F55, 0x10F59},
+    {0x10F86, 0x10F89}, {0x11047, 0x1104D}, {0x110BB, 0x110BC},
+    {0x110BE, 0x110C1}, {0x11140, 0x11143}, {0x11174, 0x11175},
+    {0x111C5, 0x111C8}, {0x111CD, 0x111CD}, {0x111DB, 0x111DB},
+    {0x111DD, 0x111DF}, {0x11238, 0x1123D}, {0x112A9, 0x112A9},
+    {0x1144B, 0x1144F}, {0x1145A, 0x1145B}, {0x1145D, 0x1145D},
+    {0x114C6, 0x114C6}, {0x115C1, 0x115D7}, {0x11641, 0x11643},
+    {0x11660, 0x1166C}, {0x116B9, 0x116B9}, {0x1173C, 0x1173F},
+    {0x1183B, 0x1183B}, {0x11944, 0x11946}, {0x119E2, 0x119E2},
+    {0x11A3F, 0x11A46}, {0x11A9A, 0x11A9C}, {0x11A9E, 0x11AA2},
+    {0x11B00, 0x11B09}, {0x11C41, 0x11C45}, {0x11C70, 0x11C71},
+    {0x11EF7, 0x11EF8}, {0x11F43, 0x11F4F}, {0x11FD5, 0x11FF1},
+    {0x11FFF, 0x11FFF}, {0x12470, 0x12474}, {0x12FF1, 0x12FF2},
+    {0x16A6E, 0x16A6F}, {0x16AF5, 0x16AF5}, {0x16B37, 0x16B3F},
+    {0x16B44, 0x16B45}, {0x16E97, 0x16E9A}, {0x16FE2, 0x16FE2},
+    {0x1BC9C, 0x1BC9C}, {0x1BC9F, 0x1BC9F}, {0x1CF50, 0x1CFC3},
+    {0x1D000, 0x1D0F5}, {0x1D100, 0x1D126}, {0x1D129, 0x1D164},
+    {0x1D16A, 0x1D16C}, {0x1D183, 0x1D184}, {0x1D18C, 0x1D1A9},
+    {0x1D1AE, 0x1D1EA}, {0x1D200, 0x1D241}, {0x1D245, 0x1D245},
+    {0x1D300, 0x1D356}, {0x1D6C1, 0x1D6C1}, {0x1D6DB, 0x1D6DB},
+    {0x1D6FB, 0x1D6FB}, {0x1D715, 0x1D715}, {0x1D735, 0x1D735},
+    {0x1D74F, 0x1D74F}, {0x1D76F, 0x1D76F}, {0x1D789, 0x1D789},
+    {0x1D7A9, 0x1D7A9}, {0x1D7C3, 0x1D7C3}, {0x1D800, 0x1D9FF},
+    {0x1DA37, 0x1DA3A}, {0x1DA6D, 0x1DA74}, {0x1DA76, 0x1DA83},
+    {0x1DA85, 0x1DA8B}, {0x1E14F, 0x1E14F}, {0x1E2FF, 0x1E2FF},
+    {0x1E95E, 0x1E95F}, {0x1ECAC, 0x1ECAC}, {0x1ECB0, 0x1ECB0},
+    {0x1ED2E, 0x1ED2E}, {0x1EEF0, 0x1EEF1}, {0x1F000, 0x1F02B},
+    {0x1F030, 0x1F093}, {0x1F0A0, 0x1F0AE}, {0x1F0B1, 0x1F0BF},
+    {0x1F0C1, 0x1F0CF}, {0x1F0D1, 0x1F0F5}, {0x1F10D, 0x1F1AD},
+    {0x1F1E6, 0x1F202}, {0x1F210, 0x1F23B}, {0x1F240, 0x1F248},
+    {0x1F250, 0x1F251}, {0x1F260, 0x1F265}, {0x1F300, 0x1F6D7},
+    {0x1F6DC, 0x1F6EC}, {0x1F6F0, 0x1F6FC}, {0x1F700, 0x1F776},
+    {0x1F77B, 0x1F7D9}, {0x1F7E0, 0x1F7EB}, {0x1F7F0, 0x1F7F0},
+    {0x1F800, 0x1F80B}, {0x1F810, 0x1F847}, {0x1F850, 0x1F859},
+    {0x1F860, 0x1F887}, {0x1F890, 0x1F8AD}, {0x1F8B0, 0x1F8B1},
+    {0x1F900, 0x1FA53}, {0x1FA60, 0x1FA6D}, {0x1FA70, 0x1FA7C},
+    {0x1FA80, 0x1FA88}, {0x1FA90, 0x1FABD}, {0x1FABF, 0x1FAC5},
+    {0x1FACE, 0x1FADB}, {0x1FAE0, 0x1FAE8}, {0x1FAF0, 0x1FAF8},
+    {0x1FB00, 0x1FB92}, {0x1FB94, 0x1FBCA},
+};
+
+inline bool IsUnicodePunctuation(uint32_t code) {
+  const CodePointRange& range = FindLastEntry(kPunctuationRanges, code);
+  return code >= range.first && code <= range.last;
+}
+
+// Every `stride`-th code point from `first` to `last` folds to itself plus
+// `delta`.
+struct CaseFoldRun {
+  uint32_t first;
+  uint32_t last;
+  uint32_t stride;
+  int32_t delta;
+};
+
+// Simple case foldings outside ASCII (Unicode 15.1).
+inline constexpr CaseFoldRun kCaseFoldRuns[] = {
+    {0xB5, 0xB5, 1, 775},        {0xC0, 0xD6, 1, 32},
+    {0xD8, 0xDE, 1, 32},         {0x100, 0x12E, 2, 1},
+    {0x132, 0x136, 2, 1},        {0x139, 0x147, 2, 1},
+    {0x14A, 0x176, 2, 1},        {0x178, 0x178, 1, -121},
+    {0x179, 0x17D, 2, 1},        {0x17F, 0x17F, 1, -268},
+    {0x181, 0x181, 1, 210},      {0x182, 0x184, 2, 1},
+    {0x186, 0x186, 1, 206},      {0x187, 0x187, 1, 1},
+    {0x189, 0x18A, 1, 205},      {0x18B, 0x18B, 1, 1},
+    {0x18E, 0x18E, 1, 79},       {0x18F, 0x18F, 1, 202},
+    {0x190, 0x190, 1, 203},      {0x191, 0x191, 1, 1},
+    {0x193, 0x193, 1, 205},      {0x194, 0x194, 1, 207},
+    {0x196, 0x196, 1, 211},      {0x197, 0x197, 1, 209},
+    {0x198, 0x198, 1, 1},        {0x19C, 0x19C, 1, 211},
+    {0x19D, 0x19D, 1, 213},      {0x19F, 0x19F, 1, 214},
+    {0x1A0, 0x1A4, 2, 1},        {0x1A6, 0x1A6, 1, 218},
+    {0x1A7, 0x1A7, 1, 1},        {0x1A9, 0x1A9, 1, 218},
+    {0x1AC, 0x1AC, 1, 1},        {0x1AE, 0x1AE, 1, 218},
+    {0x1AF, 0x1AF, 1, 1},        {0x1B1, 0x1B2, 1, 217},
+    {0x1B3, 0x1B5, 2, 1},        {0x1B7, 0x1B7, 1, 219},
+    {0x1B8, 0x1B8, 1, 1},        {0x1BC, 0x1BC, 1, 1},
+    {0x1C4, 0x1C4, 1, 2},        {0x1C5, 0x1C5, 1, 1},
+    {0x1C7, 0x1C7, 1, 2},        {0x1C8, 0x1C8, 1, 1},
+    {0x1CA, 0x1CA, 1, 2},        {0x1CB, 0x1DB, 2, 1},
+    {0x1DE, 0x1EE, 2, 1},        {0x1F1, 0x1F1, 1, 2},
+    {0x1F2, 0x1F4, 2, 1},        {0x1F6, 0x1F6, 1, -97},
+    {0x1F7, 0x1F7, 1, -56},      {0x1F8, 0x21E, 2, 1},
+    {0x220, 0x220, 1, -130},     {0x222, 0x232, 2, 1},
+    {0x23A, 0x23A, 1, 10795},    {0x23B, 0x23B, 1, 1},
+    {0x23D, 0x23D, 1, -163},     {0x23E, 0x23E, 1, 10792},
+    {0x241, 0x241, 1, 1},        {0x243, 0x243, 1, -195},
+    {0x244, 0x244, 1, 69},       {0x245, 0x245, 1, 71},
+    {0x246, 0x24E, 2, 1},        {0x345, 0x345, 1, 116},
+    {0x370, 0x372, 2, 1},        {0x376, 0x376, 1, 1},
+    {0x37F, 0x37F, 1, 116},      {0x386, 0x386, 1, 38},
+    {0x388, 0x38A, 1, 37},       {0x38C, 0x38C, 1, 64},
+    {0x38E, 0x38F, 1, 63},       {0x391, 0x3A1, 1, 32},
+    {0x3A3, 0x3AB, 1, 32},       {0x3C2, 0x3C2, 1, 1},
+    {0x3CF, 0x3CF, 1, 8},        {0x3D0, 0x3D0, 1, -30},
+    {0x3D1, 0x3D1, 1, -25},      {0x3D5, 0x3D5, 1, -15},
+    {0x3D6, 0x3D6, 1, -22},      {0x3D8, 0x3EE, 2, 1},
+    {0x3F0, 0x3F0, 1, -54},      {0x3F1, 0x3F1, 1, -48},
+    {0x3F4, 0x3F4, 1, -60},      {0x3F5, 0x3F5, 1, -64},
+    {0x3F7, 0x3F7, 1, 1},        {0x3F9, 0x3F9, 1, -7},
+    {0x3FA, 0x3FA, 1, 1},        {0x3FD, 0x3FF, 1, -130},
+    {0x400, 0x40F, 1, 80},       {0x410, 0x42F, 1, 32},
+    {0x460, 0x480, 2, 1},        {0x48A, 0x4BE, 2, 1},
+    {0x4C0, 0x4C0, 1, 15},       {0x4C1, 0x4CD, 2, 1},
+    {0x4D0, 0x52E, 2, 1},        {0x531, 0x556, 1, 48},
+    {0x10A0, 0x10C5, 1, 7264},   {0x10C7, 0x10C7, 1, 7264},
+    {0x10CD, 0x10CD, 1, 7264},   {0x13F8, 0x13FD, 1, -8},
+    {0x1C80, 0x1C80, 1, -6222},  {0x1C81, 0x1C81, 1, -6221},
+    {0x1C82, 0x1C82, 1, -6212},  {0x1C83, 0x1C84, 1, -6210},
+    {0x1C85, 0x1C85, 1, -6211},  {0x1C86, 0x1C86, 1, -6204},
+    {0x1C87, 0x1C87, 1, -6180},  {0x1C88, 0x1C88, 1, 35267},
+    {0x1C90, 0x1CBA, 1, -3008},  {0x1CBD, 0x1CBF, 1, -3008},
+    {0x1E00, 0x1E94, 2, 1},      {0x1E9B, 0x1E9B, 1, -58},
+    {0x1EA0, 0x1EFE, 2, 1},      {0x1F08, 0x1F0F, 1, -8},
+    {0x1F18, 0x1F1D, 1, -8},     {0x1F28, 0x1F2F, 1, -8},
+    {0x1F38, 0x1F3F, 1, -8},     {0x1F48, 0x1F4D, 1, -8},
+    {0x1F59, 0x1F5F, 2, -8},     {0x1F68, 0x1F6F, 1, -8},
+    {0x1FB8, 0x1FB9, 1, -8},     {0x1FBA, 0x1FBB, 1, -74},
+    {0x1FBE, 0x1FBE, 1, -7173},  {0x1FC8, 0x1FCB, 1, -86},
+    {0x1FD8, 0x1FD9, 1, -8},     {0x1FDA, 0x1FDB, 1, -100},
+    {0x1FE8, 0x1FE9, 1, -8},     {0x1FEA, 0x1FEB, 1, -112},
+    {0x1FEC, 0x1FEC, 1, -7},     {0x1FF8, 0x1FF9, 1, -128},
+    {0x1FFA, 0x1FFB, 1, -126},   {0x2126, 0x2126, 1, -7517},
+    {0x212A, 0x212A, 1, -8383},  {0x212B, 0x212B, 1, -8262},
+    {0x2132, 0x2132, 1, 28},     {0x2160, 0x216F, 1, 16},
+    {0x2183, 0x2183, 1, 1},      {0x24B6, 0x24CF, 1, 26},
+    {0x2C00, 0x2C2F, 1, 48},     {0x2C60, 0x2C60, 1, 1},
+    {0x2C62, 0x2C62, 1, -10743}, {0x2C63, 0x2C63, 1, -3814},
+    {0x2C64, 0x2C64, 1, -10727}, {0x2C67, 0x2C6B, 2, 1},
+    {0x2C6D, 0x2C6D, 1, -10780}, {0x2C6E, 0x2C6E, 1, -10749},
+    {0x2C6F, 0x2C6F, 1, -10783}, {0x2C70, 0x2C70, 1, -10782},
+    {0x2C72, 0x2C72, 1, 1},      {0x2C75, 0x2C75, 1, 1},
+    {0x2C7E, 0x2C7F, 1, -10815}, {0x2C80, 0x2CE2, 2, 1},
+    {0x2CEB, 0x2CED, 2, 1},      {0x2CF2, 0x2CF2, 1, 1},
+    {0xA640, 0xA66C, 2, 1},      {0xA680, 0xA69A, 2, 1},
+    {0xA722, 0xA72E, 2, 1},      {0xA732, 0xA76E, 2, 1},
+    {0xA779, 0xA77B, 2, 1},      {0xA77D, 0xA77D, 1, -35332},
+    {0xA77E, 0xA786, 2, 1},      {0xA78B, 0xA78B, 1, 1},
+    {0xA78D, 0xA78D, 1, -42280}, {0xA790, 0xA792, 2, 1},
+    {0xA796, 0xA7A8, 2, 1},      {0xA7AA, 0xA7AA, 1, -42308},
+    {0xA7AB, 0xA7AB, 1, -42319}, {0xA7AC, 0xA7AC, 1, -42315},
+    {0xA7AD, 0xA7AD, 1, -42305}, {0xA7AE, 0xA7AE, 1, -42308},
+    {0xA7B0, 0xA7B0, 1, -42258}, {0xA7B1, 0xA7B1, 1, -42282},
+    {0xA7B2, 0xA7B2, 1, -42261}, {0xA7B3, 0xA7B3, 1, 928},
+    {0xA7B4, 0xA7C2, 2, 1},      {0xA7C4, 0xA7C4, 1, -48},
+    {0xA7C5, 0xA7C5, 1, -42307}, {0xA7C6, 0xA7C6, 1, -35384},
+    {0xA7C7, 0xA7C9, 2, 1},      {0xA7D0, 0xA7D0, 1, 1},
+    {0xA7D6, 0xA7D8, 2, 1},      {0xA7F5, 0xA7F5, 1, 1},
+    {0xAB70, 0xABBF, 1, -38864}, {0xFF21, 0xFF3A, 1, 32},
+    {0x10400, 0x10427, 1, 40},   {0x104B0, 0x104D3, 1, 40},
+    {0x10570, 0x1057A, 1, 39},   {0x1057C, 0x1058A, 1, 39},
+    {0x1058C, 0x10592, 1, 39},   {0x10594, 0x10595, 1, 39},
+    {0x10C80, 0x10CB2, 1, 64},   {0x118A0, 0x118BF, 1, 32},
+    {0x16E40, 0x16E5F, 1, 32},   {0x1E900, 0x1E921, 1, 34},
+};
+
+// Code points that fold to more than one.
+struct CaseFoldExpansion {
+  uint32_t first;
+  uint32_t folded[3];  // Padded with zeros.
+};
+
+inline constexpr CaseFoldExpansion kCaseFoldExpansions[] = {
+    {0xDF, {0x73, 0x73, 0x0}},       {0x130, {0x69, 0x307, 0x0}},
+    {0x149, {0x2BC, 0x6E, 0x0}},     {0x1F0, {0x6A, 0x30C, 0x0}},
+    {0x390, {0x3B9, 0x308, 0x301}},  {0x3B0, {0x3C5, 0x308, 0x301}},
+    {0x587, {0x565, 0x582, 0x0}},    {0x1E96, {0x68, 0x331, 0x0}},
+    {0x1E97, {0x74, 0x308, 0x0}},    {0x1E98, {0x77, 0x30A, 0x0}},
+    {0x1E99, {0x79, 0x30A, 0x0}},    {0x1E9A, {0x61, 0x2BE, 0x0}},
+    {0x1E9E, {0x73, 0x73, 0x0}},     {0x1F50, {0x3C5, 0x313, 0x0}},
+    {0x1F52, {0x3C5, 0x313, 0x300}}, {0x1F54, {0x3C5, 0x313, 0x301}},
+    {0x1F56, {0x3C5, 0x313, 0x342}}, {0x1F80, {0x1F00, 0x3B9, 0x0}},
+    {0x1F81, {0x1F01, 0x3B9, 0x0}},  {0x1F82, {0x1F02, 0x3B9, 0x0}},
+    {0x1F83, {0x1F03, 0x3B9, 0x0}},  {0x1F84, {0x1F04, 0x3B9, 0x0}},
+    {0x1F85, {0x1F05, 0x3B9, 0x0}},  {0x1F86, {0x1F06, 0x3B9, 0x0}},
+    {0x1F87, {0x1F07, 0x3B9, 0x0}},  {0x1F88, {0x1F00, 0x3B9, 0x0}},
+    {0x1F89, {0x1F01, 0x3B9, 0x0}},  {0x1F8A, {0x1F02, 0x3B9, 0x0}},
+    {0x1F8B, {0x1F03, 0x3B9, 0x0}},  {0x1F8C, {0x1F04, 0x3B9, 0x0}},
+    {0x1F8D, {0x1F05, 0x3B9, 0x0}},  {0x1F8E, {0x1F06, 0x3B9, 0x0}},
+    {0x1F8F, {0x1F07, 0x3B9, 0x0}},  {0x1F90, {0x1F20, 0x3B9, 0x0}},
+    {0x1F91, {0x1F21, 0x3B9, 0x0}},  {0x1F92, {0x1F22, 0x3B9, 0x0}},
+    {0x1F93, {0x1F23, 0x3B9, 0x0}},  {0x1F94, {0x1F24, 0x3B9, 0x0}},
+    {0x1F95, {0x1F25, 0x3B9, 0x0}},  {0x1F96, {0x1F26, 0x3B9, 0x0}},
+    {0x1F97, {0x1F27, 0x3B9, 0x0}},  {0x1F98, {0x1F20, 0x3B9, 0x0}},
+    {0x1F99, {0x1F21, 0x3B9, 0x0}},  {0x1F9A, {0x1F22, 0x3B9, 0x0}},
+    {0x1F9B, {0x1F23, 0x3B9, 0x0}},  {0x1F9C, {0x1F24, 0x3B9, 0x0}},
+    {0x1F9D, {0x1F25, 0x3B9, 0x0}},  {0x1F9E, {0x1F26, 0x3B9, 0x0}},
+    {0x1F9F, {0x1F27, 0x3B9, 0x0}},  {0x1FA0, {0x1F60, 0x3B9, 0x0}},
+    {0x1FA1, {0x1F61, 0x3B9, 0x0}},  {0x1FA2, {0x1F62, 0x3B9, 0x0}},
+    {0x1FA3, {0x1F63, 0x3B9, 0x0}},  {0x1FA4, {0x1F64, 0x3B9, 0x0}},
+    {0x1FA5, {0x1F65, 0x3B9, 0x0}},  {0x1FA6, {0x1F66, 0x3B9, 0x0}},
+    {0x1FA7, {0x1F67, 0x3B9, 0x0}},  {0x1FA8, {0x1F60, 0x3B9, 0x0}},
+    {0x1FA9, {0x1F61, 0x3B9, 0x0}},  {0x1FAA, {0x1F62, 0x3B9, 0x0}},
+    {0x1FAB, {0x1F63, 0x3B9, 0x0}},  {0x1FAC, {0x1F64, 0x3B9, 0x0}},
+    {0x1FAD, {0x1F65, 0x3B9, 0x0}},  {0x1FAE, {0x1F66, 0x3B9, 0x0}},
+    {0x1FAF, {0x1F67, 0x3B9, 0x0}},  {0x1FB2, {0x1F70, 0x3B9, 0x0}},
+    {0x1FB3, {0x3B1, 0x3B9, 0x0}},   {0x1FB4, {0x3AC, 0x3B9, 0x0}},
+    {0x1FB6, {0x3B1, 0x342, 0x0}},   {0x1FB7, {0x3B1, 0x342, 0x3B9}},
+    {0x1FBC, {0x3B1, 0x3B9, 0x0}},   {0x1FC2, {0x1F74, 0x3B9, 0x0}},
+    {0x1FC3, {0x3B7, 0x3B9, 0x0}},   {0x1FC4, {0x3AE, 0x3B9, 0x0}},
+    {0x1FC6, {0x3B7, 0x342, 0x0}},   {0x1FC7, {0x3B7, 0x342, 0x3B9}},
+    {0x1FCC, {0x3B7, 0x3B9, 0x0}},   {0x1FD2, {0x3B9, 0x308, 0x300}},
+    {0x1FD3, {0x3B9, 0x308, 0x301}}, {0x1FD6, {0x3B9, 0x342, 0x0}},
+    {0x1FD7, {0x3B9, 0x308, 0x342}}, {0x1FE2, {0x3C5, 0x308, 0x300}},
+    {0x1FE3, {0x3C5, 0x308, 0x301}}, {0x1FE4, {0x3C1, 0x313, 0x0}},
+    {0x1FE6, {0x3C5, 0x342, 0x0}},   {0x1FE7, {0x3C5, 0x308, 0x342}},
+    {0x1FF2, {0x1F7C, 0x3B9, 0x0}},  {0x1FF3, {0x3C9, 0x3B9, 0x0}},
+    {0x1FF4, {0x3CE, 0x3B9, 0x0}},   {0x1FF6, {0x3C9, 0x342, 0x0}},
+    {0x1FF7, {0x3C9, 0x342, 0x3B9}}, {0x1FFC, {0x3C9, 0x3B9, 0x0}},
+    {0xFB00, {0x66, 0x66, 0x0}},     {0xFB01, {0x66, 0x69, 0x0}},
+    {0xFB02, {0x66, 0x6C, 0x0}},     {0xFB03, {0x66, 0x66, 0x69}},
+    {0xFB04, {0x66, 0x66, 0x6C}},    {0xFB05, {0x73, 0x74, 0x0}},
+    {0xFB06, {0x73, 0x74, 0x0}},     {0xFB13, {0x574, 0x576, 0x0}},
+    {0xFB14, {0x574, 0x565, 0x0}},   {0xFB15, {0x574, 0x56B, 0x0}},
+    {0xFB16, {0x57E, 0x576, 0x0}},   {0xFB17, {0x574, 0x56D, 0x0}},
+};
+
+inline void AppendCaseFolded(uint32_t code, TextBuffer* out) {
+  const auto append = [out](uint32_t folded) {
+    char utf8[4];
+    const uint32_t size = EncodeUtf8(folded, utf8);
+    AppendText({utf8, size}, out);
+  };
+  const CaseFoldExpansion& expansion = FindLastEntry(kCaseFoldExpansions, code);
+  if (expansion.first == code) {
+    for (uint32_t folded : expansion.folded) {
+      if (folded != 0) append(folded);
+    }
+    return;
+  }
+  const CaseFoldRun& run = FindLastEntry(kCaseFoldRuns, code);
+  if (code >= run.first && code <= run.last &&
+      (code - run.first) % run.stride == 0) {
+    code += static_cast<uint32_t>(run.delta);
+  }
+  append(code);
+}
+
+// Runs the block pass over a source text. `normalized` has to outlive the
+// results.
+inline void RunBlockPass(std::string_view input, BlockPass* blocks,
+                         std::string* normalized) {
+  const std::string_view source = SkipByteOrderMark(input);
+  if (blocks->Run(source)) return;
+  NormalizeSource(source, normalized);
+  blocks->Run(*normalized);
 }
 
 }  // namespace detail
 
 // =============================================================================
-// Inline Parser
-// =============================================================================
-
-class InlineParser {
- public:
-  explicit InlineParser(const LinkRefMap* link_refs = nullptr,
-                        std::deque<std::pmr::string>* string_storage = nullptr,
-                        std::pmr::vector<InlineNode>* inline_pool = nullptr)
-      : link_references_(link_refs),
-        string_storage_(string_storage),
-        inline_pool_(inline_pool) {}
-
-  std::pmr::vector<InlineNodeId> Parse(std::string_view text) {
-    text_ = text;
-    pos_ = 0;
-    return ParseInlines();
-  }
-
- private:
-  std::string_view text_;
-  size_t pos_ = 0;
-  const LinkRefMap* link_references_ = nullptr;
-  std::deque<std::pmr::string>* string_storage_ = nullptr;
-  std::pmr::vector<InlineNode>* inline_pool_ = nullptr;
-
-  // Store a string in persistent storage and return a view into it
-  std::string_view StoreString(std::pmr::string s) {
-    string_storage_->push_back(std::move(s));
-    return string_storage_->back();
-  }
-
-  // Add a node to the pool and return its ID
-  InlineNodeId AddToPool(InlineNode node) {
-    InlineNodeId id = static_cast<InlineNodeId>(inline_pool_->size());
-    inline_pool_->push_back(std::move(node));
-    return id;
-  }
-
-  // Convert a vector of nodes to IDs by adding them all to the pool
-  std::pmr::vector<InlineNodeId> NodesToIds(
-      std::pmr::vector<InlineNode>& nodes) {
-    std::pmr::vector<InlineNodeId> ids;
-    ids.reserve(nodes.size());
-    for (auto& node : nodes) {
-      ids.push_back(AddToPool(std::move(node)));
-    }
-    return ids;
-  }
-
-  struct DelimiterNode {
-    size_t pos;       // Position in result vector
-    size_t text_pos;  // Position in original text (for extracting raw labels)
-    size_t count;
-    char delimiter;
-    bool can_open;
-    bool can_close;
-    bool active;
-    std::pmr::vector<InlineNode>* target;
-  };
-
-  // Check if brackets are balanced in text between start and end (exclusive)
-  bool AreBracketsBalanced(size_t start, size_t end) {
-    int depth = 0;
-    for (size_t i = start; i < end && i < text_.size(); ++i) {
-      if (text_[i] == '\\' && i + 1 < end) {
-        ++i;  // Skip escaped character
-        continue;
-      }
-      if (text_[i] == '[') ++depth;
-      if (text_[i] == ']') --depth;
-      if (depth < 0) [[unlikely]]
-        return false;  // More closes than opens
-    }
-    return depth == 0;
-  }
-
-  std::pmr::vector<InlineNodeId> ParseInlines() {
-    std::pmr::vector<InlineNode> result;
-    // Reserve based on text length heuristic (~1 node per 20 chars)
-    result.reserve(text_.size() / 20 + 4);
-
-    std::pmr::vector<DelimiterNode> delimiter_stack;
-
-    // Track spans instead of accumulating text
-    size_t text_start = 0;
-    bool in_span = false;
-
-    auto flush_text = [&]() {
-      if (in_span && text_start < pos_) {
-        result.push_back(Text(text_.substr(text_start, pos_ - text_start)));
-        in_span = false;
-      }
-    };
-
-    auto flush_text_trimmed = [&]() {
-      // Flush text but trim trailing spaces (for soft breaks)
-      if (in_span && text_start < pos_) {
-        size_t end = pos_;
-        while (end > text_start && text_[end - 1] == ' ') {
-          --end;
-        }
-        if (end > text_start) {
-          result.push_back(Text(text_.substr(text_start, end - text_start)));
-        }
-        in_span = false;
-      }
-    };
-
-    auto start_span = [&]() {
-      if (!in_span) {
-        text_start = pos_;
-        in_span = true;
-      }
-    };
-
-    while (pos_ < text_.size()) {
-      char c = text_[pos_];
-
-      // Check for backslash escape
-      if (c == '\\' && pos_ + 1 < text_.size()) {
-        char next = text_[pos_ + 1];
-        if (detail::IsAsciiPunctuation(next)) {
-          flush_text();
-          // The escaped char is at pos_+1 in the input, use a view into it
-          result.push_back(Text(text_.substr(pos_ + 1, 1)));
-          pos_ += 2;
-          continue;
-        } else if (next == '\n') {
-          flush_text();
-          result.push_back(HardBreak{});
-          pos_ += 2;
-          continue;
-        }
-      }
-
-      // Check for HTML entity or numeric character reference
-      if (c == '&' && pos_ + 1 < text_.size()) {
-        // Flush text BEFORE trying to parse, since TryParseEntity advances pos_
-        flush_text();
-        auto entity_result = TryParseEntity();
-        if (entity_result) {
-          // Store decoded entity and create view into it
-          result.push_back(Text(StoreString(std::move(*entity_result))));
-          continue;
-        }
-        // Entity parse failed - start new span with the '&'
-        start_span();
-      }
-
-      // Check for code span
-      if (c == '`') {
-        // Flush text BEFORE trying to parse, since TryParseCodeSpan advances
-        // pos_
-        flush_text();
-        auto code_span = TryParseCodeSpan();
-        if (code_span) {
-          result.push_back(std::move(*code_span));
-          continue;
-        }
-        // Code span didn't match - include backticks in current text span
-        size_t backtick_count = 0;
-        while (pos_ + backtick_count < text_.size() &&
-               text_[pos_ + backtick_count] == '`') {
-          ++backtick_count;
-        }
-        // Start new span that includes the backticks
-        start_span();
-        pos_ += backtick_count;
-        continue;
-      }
-
-      // Check for autolink
-      if (c == '<') {
-        // Flush text BEFORE trying to parse, since Try* functions advance pos_
-        flush_text();
-        auto autolink = TryParseAutolink();
-        if (autolink) {
-          result.push_back(std::move(*autolink));
-          continue;
-        }
-
-        // Check for HTML tag
-        auto html = TryParseHtmlInline();
-        if (html) {
-          result.push_back(std::move(*html));
-          continue;
-        }
-        // Neither autolink nor HTML - treat '<' as regular text
-        start_span();
-      }
-
-      // Check for emphasis markers
-      if (c == '*' || c == '_') {
-        size_t run_start = pos_;
-        size_t run_length = 0;
-        while (pos_ + run_length < text_.size() &&
-               text_[pos_ + run_length] == c) {
-          ++run_length;
-        }
-
-        bool left_flanking = IsLeftFlanking(run_start, run_length);
-        bool right_flanking = IsRightFlanking(run_start, run_length);
-
-        bool can_open = left_flanking;
-        bool can_close = right_flanking;
-
-        if (c == '_') {
-          can_open = left_flanking &&
-                     (!right_flanking ||
-                      (run_start > 0 &&
-                       detail::IsAsciiPunctuation(text_[run_start - 1])));
-          can_close =
-              right_flanking &&
-              (!left_flanking ||
-               (run_start + run_length < text_.size() &&
-                detail::IsAsciiPunctuation(text_[run_start + run_length])));
-        }
-
-        flush_text();
-
-        // Add delimiter to stack
-        delimiter_stack.push_back({result.size(), pos_, run_length, c, can_open,
-                                   can_close, true, &result});
-
-        // Add the delimiter characters as text - view into input
-        result.push_back(Text(text_.substr(pos_, run_length)));
-        pos_ += run_length;
-        continue;
-      }
-
-      // Check for link/image start
-      if (c == '[' ||
-          (c == '!' && pos_ + 1 < text_.size() && text_[pos_ + 1] == '[')) {
-        bool is_image = (c == '!');
-        flush_text();
-
-        size_t bracket_pos = result.size();
-        size_t bracket_text_pos = pos_;  // Position in original text
-        delimiter_stack.push_back({bracket_pos, bracket_text_pos, 1,
-                                   is_image ? '!' : '[', true, false, true,
-                                   &result});
-
-        if (is_image) {
-          result.push_back(Text(text_.substr(pos_, 2)));  // "!["
-          pos_ += 2;
-        } else {
-          result.push_back(Text(text_.substr(pos_, 1)));  // "["
-          pos_ += 1;
-        }
-        continue;
-      }
-
-      // Check for link close
-      if (c == ']') {
-        flush_text();
-
-        // Look for matching opener - try multiple if brackets unbalanced
-        auto opener = delimiter_stack.end();
-        for (auto it = delimiter_stack.rbegin(); it != delimiter_stack.rend();
-             ++it) {
-          if ((it->delimiter == '[' || it->delimiter == '!') && it->active) {
-            // Check if brackets are balanced between this opener and closer
-            size_t content_start =
-                it->text_pos + (it->delimiter == '!' ? 2 : 1);
-            if (AreBracketsBalanced(content_start, pos_)) {
-              opener = std::prev(it.base());
-              break;
-            }
-            // Unbalanced - skip this opener, try earlier ones
-          }
-        }
-
-        if (opener != delimiter_stack.end()) {
-          // Try to parse link destination
-          size_t saved_pos = pos_;
-          ++pos_;  // Skip ']'
-
-          auto link_result = TryParseLinkTail();
-          if (link_result) {
-            // Build the link/image
-            bool is_image = (opener->delimiter == '!');
-
-            // Collect inline content between opener and closer
-            std::pmr::vector<InlineNode> link_content;
-            for (size_t i = opener->pos + 1; i < result.size(); ++i) {
-              link_content.push_back(std::move(result[i]));
-            }
-
-            // Extract delimiters that belong to link content and process
-            // emphasis
-            std::pmr::vector<DelimiterNode> link_delimiters;
-            for (auto it = opener + 1; it != delimiter_stack.end(); ++it) {
-              if (it->pos > opener->pos && it->pos < result.size()) {
-                DelimiterNode d = *it;
-                d.pos -= (opener->pos + 1);  // Adjust to link_content indices
-                link_delimiters.push_back(d);
-              }
-            }
-            ProcessEmphasis(link_content, link_delimiters);
-
-            // Remove everything from opener position
-            result.resize(opener->pos);
-
-            if (is_image) {
-              Image img;
-              img.destination = std::move(link_result->first);
-              img.title = std::move(link_result->second);
-              img.alt_text = GetAltText(link_content);
-              result.push_back(std::move(img));
-            } else {
-              Link link;
-              link.destination = std::move(link_result->first);
-              link.title = std::move(link_result->second);
-              link.children = NodesToIds(link_content);
-              result.push_back(std::move(link));
-            }
-
-            // Deactivate openers - when a link (not image) is formed,
-            // all preceding [ openers are also deactivated (no nested links)
-            if (!is_image) {
-              for (auto& d : delimiter_stack) {
-                if (d.delimiter == '[') {
-                  d.active = false;
-                }
-              }
-            }
-            delimiter_stack.erase(opener, delimiter_stack.end());
-            continue;
-          }
-
-          // Try shortcut/collapsed reference link
-          // Check if TryParseLinkTail consumed a collapsed reference []
-          bool is_collapsed_ref =
-              (pos_ == saved_pos + 3 && saved_pos + 2 < text_.size() &&
-               text_[saved_pos + 1] == '[' && text_[saved_pos + 2] == ']');
-
-          // Check if there was a full reference [label] that failed lookup
-          // In that case, don't try shortcut reference - per CommonMark spec,
-          // if a full reference [foo][bar] fails because bar is undefined,
-          // we don't fall back to shortcut [foo]
-          bool had_full_ref_attempt =
-              (saved_pos + 1 < text_.size() && text_[saved_pos + 1] == '[' &&
-               !is_collapsed_ref);
-          if (had_full_ref_attempt) {
-            // Full reference was attempted but failed - don't try shortcut
-            pos_ = saved_pos;
-            opener->active = false;
-            result.push_back(Text(text_.substr(pos_, 1)));  // "]"
-            ++pos_;
-            continue;
-          }
-
-          // Only reset pos_ if not a collapsed reference - in that case
-          // TryParseLinkTail correctly consumed the [] but returned nullopt
-          if (!is_collapsed_ref) {
-            pos_ = saved_pos + 1;
-          }
-
-          // Look up the text inside brackets as a reference label
-          // IMPORTANT: Use raw text from text_ to preserve escapes for matching
-          // (Text nodes have already decoded escapes like \! to !)
-          size_t label_start =
-              opener->text_pos + (opener->delimiter == '!' ? 2 : 1);
-          size_t label_end = saved_pos;  // Position of ']'
-          std::string_view label_text =
-              text_.substr(label_start, label_end - label_start);
-
-          auto ref_result = LookupReference(label_text);
-          if (ref_result) {
-            bool is_image = (opener->delimiter == '!');
-
-            std::pmr::vector<InlineNode> link_content;
-            for (size_t i = opener->pos + 1; i < result.size(); ++i) {
-              link_content.push_back(std::move(result[i]));
-            }
-
-            // Extract delimiters that belong to link content and process
-            // emphasis
-            std::pmr::vector<DelimiterNode> link_delimiters;
-            for (auto it = opener + 1; it != delimiter_stack.end(); ++it) {
-              if (it->pos > opener->pos && it->pos < result.size()) {
-                DelimiterNode d = *it;
-                d.pos -= (opener->pos + 1);  // Adjust to link_content indices
-                link_delimiters.push_back(d);
-              }
-            }
-            ProcessEmphasis(link_content, link_delimiters);
-
-            result.resize(opener->pos);
-
-            if (is_image) {
-              Image img;
-              img.destination = std::move(ref_result->first);
-              img.title = std::move(ref_result->second);
-              img.alt_text = GetAltText(link_content);
-              result.push_back(std::move(img));
-            } else {
-              Link link;
-              link.destination = std::move(ref_result->first);
-              link.title = std::move(ref_result->second);
-              link.children = NodesToIds(link_content);
-              result.push_back(std::move(link));
-            }
-
-            // Deactivate openers - when a link (not image) is formed,
-            // all preceding [ openers are also deactivated (no nested links)
-            if (!is_image) {
-              for (auto& d : delimiter_stack) {
-                if (d.delimiter == '[') {
-                  d.active = false;
-                }
-              }
-            }
-            delimiter_stack.erase(opener, delimiter_stack.end());
-            // Note: pos_ was already advanced past ']' at line 1167
-            continue;
-          }
-
-          pos_ = saved_pos;
-          // Deactivate this opener since it couldn't form a link
-          opener->active = false;
-        }
-
-        result.push_back(Text(text_.substr(pos_, 1)));  // "]"
-        ++pos_;
-        continue;
-      }
-
-      // Check for hard break (two spaces at end of line)
-      if (c == ' ') {
-        size_t space_count = 0;
-        while (pos_ + space_count < text_.size() &&
-               text_[pos_ + space_count] == ' ') {
-          ++space_count;
-        }
-        if (pos_ + space_count < text_.size() &&
-            text_[pos_ + space_count] == '\n') {
-          if (space_count >= 2) {
-            flush_text();
-            result.push_back(HardBreak{});
-            pos_ += space_count + 1;
-            continue;
-          }
-        }
-      }
-
-      // Check for soft break
-      if (c == '\n') {
-        // Trim trailing spaces from text span
-        flush_text_trimmed();
-        result.push_back(SoftBreak{});
-        ++pos_;
-        continue;
-      }
-
-      // Regular character - extend current span
-      start_span();
-      ++pos_;
-    }
-
-    flush_text();
-
-    // Process emphasis
-    ProcessEmphasis(result, delimiter_stack);
-
-    // Convert local nodes to pool IDs
-    return NodesToIds(result);
-  }
-
-  // Find the start position of the UTF-8 character before the given position
-  size_t FindPrevCharStart(size_t pos) const {
-    if (pos == 0) return 0;
-    size_t i = pos - 1;
-    // Walk back through continuation bytes (10xxxxxx)
-    while (i > 0 && (static_cast<unsigned char>(text_[i]) & 0xC0) == 0x80) {
-      --i;
-    }
-    return i;
-  }
-
-  bool IsLeftFlanking(size_t pos, size_t length) {
-    if (pos + length >= text_.size()) return false;
-
-    // Get code point after the delimiter run
-    auto [after_cp, after_len] = detail::DecodeUtf8At(text_, pos + length);
-
-    // Not left-flanking if followed by Unicode whitespace
-    if (detail::IsUnicodeWhitespaceCodepoint(after_cp)) return false;
-
-    // Left-flanking if not followed by Unicode punctuation
-    if (!detail::IsUnicodePunctuation(after_cp)) return true;
-
-    // Followed by punctuation - check if preceded by whitespace or punctuation
-    if (pos == 0) return true;  // Start of string is like whitespace
-
-    // Get code point before the delimiter run
-    size_t before_start = FindPrevCharStart(pos);
-    auto [before_cp, before_len] = detail::DecodeUtf8At(text_, before_start);
-
-    return detail::IsUnicodeWhitespaceCodepoint(before_cp) ||
-           detail::IsUnicodePunctuation(before_cp);
-  }
-
-  bool IsRightFlanking(size_t pos, size_t length) {
-    if (pos == 0) return false;
-
-    // Get code point before the delimiter run
-    size_t before_start = FindPrevCharStart(pos);
-    auto [before_cp, before_len] = detail::DecodeUtf8At(text_, before_start);
-
-    // Not right-flanking if preceded by Unicode whitespace
-    if (detail::IsUnicodeWhitespaceCodepoint(before_cp)) return false;
-
-    // Right-flanking if not preceded by Unicode punctuation
-    if (!detail::IsUnicodePunctuation(before_cp)) return true;
-
-    // Preceded by punctuation - check if followed by whitespace or punctuation
-    if (pos + length >= text_.size())
-      return true;  // End of string is like whitespace
-
-    // Get code point after the delimiter run
-    auto [after_cp, after_len] = detail::DecodeUtf8At(text_, pos + length);
-
-    return detail::IsUnicodeWhitespaceCodepoint(after_cp) ||
-           detail::IsUnicodePunctuation(after_cp);
-  }
-
-  std::pmr::vector<DelimiterNode>::iterator FindLinkOpener(
-      std::pmr::vector<DelimiterNode>& stack) {
-    for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
-      if ((it->delimiter == '[' || it->delimiter == '!') && it->active) {
-        return std::prev(it.base());
-      }
-    }
-    return stack.end();
-  }
-
-  std::optional<Code> TryParseCodeSpan() {
-    size_t start = pos_;
-    size_t backtick_count = 0;
-    while (pos_ + backtick_count < text_.size() &&
-           text_[pos_ + backtick_count] == '`') {
-      ++backtick_count;
-    }
-
-    size_t content_start = pos_ + backtick_count;
-    size_t search_pos = content_start;
-
-    while (search_pos < text_.size()) {
-      if (text_[search_pos] == '`') {
-        size_t close_count = 0;
-        while (search_pos + close_count < text_.size() &&
-               text_[search_pos + close_count] == '`') {
-          ++close_count;
-        }
-        if (close_count == backtick_count) {
-          // Found matching closer
-          std::pmr::string content(
-              text_.substr(content_start, search_pos - content_start));
-
-          // Normalize: replace newlines with spaces
-          for (char& code_char : content) {
-            if (code_char == '\n') code_char = ' ';
-          }
-
-          // Strip single leading and trailing space if both present
-          if (content.size() >= 2 && content.front() == ' ' &&
-              content.back() == ' ' &&
-              content.find_first_not_of(' ') != std::string::npos) {
-            content = content.substr(1, content.size() - 2);
-          }
-
-          pos_ = search_pos + close_count;
-          return Code(std::move(content));
-        }
-        search_pos += close_count;
-      } else {
-        ++search_pos;
-      }
-    }
-
-    pos_ = start;
-    return std::nullopt;
-  }
-
-  std::optional<InlineNode> TryParseAutolink() {
-    if (pos_ >= text_.size() || text_[pos_] != '<') [[unlikely]]
-      return std::nullopt;
-
-    size_t start = pos_ + 1;
-    size_t end = start;
-
-    while (end < text_.size() && text_[end] != '>' && text_[end] != '<' &&
-           text_[end] != '\n') {
-      ++end;
-    }
-
-    if (end >= text_.size() || text_[end] != '>') [[unlikely]]
-      return std::nullopt;
-
-    std::string_view content = text_.substr(start, end - start);
-
-    // Check for URI autolink
-    static const std::regex uri_regex(
-        R"(^[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*$)");
-    std::string content_str(content);  // For regex matching only
-    if (std::regex_match(content_str, uri_regex)) {
-      pos_ = end + 1;
-      Link link;
-      link.destination = detail::EncodeUrl(content);
-      link.children.push_back(AddToPool(Text(content)));
-      return link;
-    }
-
-    // Check for email autolink
-    static const std::regex email_regex(
-        R"(^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9])"
-        R"((?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)"
-        R"((?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$)");
-    if (std::regex_match(content_str, email_regex)) {
-      pos_ = end + 1;
-      Link link;
-      link.destination = "mailto:" + std::pmr::string(content);
-      link.children.push_back(AddToPool(Text(content)));
-      return link;
-    }
-
-    return std::nullopt;
-  }
-
-  std::optional<std::pmr::string> TryParseEntity() {
-    if (pos_ >= text_.size() || text_[pos_] != '&') [[unlikely]]
-      return std::nullopt;
-
-    size_t start = pos_ + 1;
-
-    // Numeric character reference
-    if (start < text_.size() && text_[start] == '#') {
-      size_t num_start = start + 1;
-      bool is_hex = false;
-
-      if (num_start < text_.size() &&
-          (text_[num_start] == 'x' || text_[num_start] == 'X')) {
-        is_hex = true;
-        ++num_start;
-      }
-
-      size_t num_end = num_start;
-      if (is_hex) {
-        while (num_end < text_.size() &&
-               std::isxdigit(static_cast<unsigned char>(text_[num_end]))) {
-          ++num_end;
-        }
-      } else {
-        while (num_end < text_.size() &&
-               std::isdigit(static_cast<unsigned char>(text_[num_end]))) {
-          ++num_end;
-        }
-      }
-
-      if (num_end > num_start && num_end < text_.size() &&
-          text_[num_end] == ';') {
-        std::string num_str(text_.substr(num_start, num_end - num_start));
-        try {
-          unsigned long code_point_ul;
-          if (is_hex) {
-            code_point_ul = std::stoul(num_str, nullptr, 16);
-          } else {
-            code_point_ul = std::stoul(num_str, nullptr, 10);
-          }
-          // Only decode valid Unicode code points (0 to 0x10FFFF)
-          if (code_point_ul <= 0x10FFFF) {
-            pos_ = num_end + 1;
-            return detail::CodePointToUtf8(
-                static_cast<uint32_t>(code_point_ul));
-          }
-          // Invalid code point - leave as literal
-        } catch (...) {
-          // Invalid number, treat as literal
-        }
-      }
-    } else if (start < text_.size()) {
-      // Named entity
-      size_t name_end = start;
-      while (name_end < text_.size() &&
-             std::isalnum(static_cast<unsigned char>(text_[name_end]))) {
-        ++name_end;
-      }
-
-      if (name_end > start && name_end < text_.size() &&
-          text_[name_end] == ';') {
-        std::string_view entity =
-            detail::LookupHtmlEntity(text_.substr(start, name_end - start));
-        if (!entity.empty()) {
-          pos_ = name_end + 1;
-          return std::pmr::string(entity);
-        }
-      }
-    }
-
-    return std::nullopt;
-  }
-
-  std::optional<HtmlInline> TryParseHtmlInline() {
-    if (pos_ >= text_.size() || text_[pos_] != '<') [[unlikely]]
-      return std::nullopt;
-
-    size_t start = pos_;
-    size_t end = pos_ + 1;
-
-    // Simple HTML tag detection
-    if (end >= text_.size()) [[unlikely]]
-      return std::nullopt;
-
-    bool is_closing = (text_[end] == '/');
-    if (is_closing) ++end;
-
-    // Check for valid tag name start
-    if (end >= text_.size() ||
-        !std::isalpha(static_cast<unsigned char>(text_[end]))) {
-      // Check for comment, CDATA, processing instruction, or declaration
-      if (text_.substr(pos_).starts_with("<!--")) {
-        // Per CommonMark spec: <!--> and <!---> are valid (immediately closed)
-        // Otherwise, find --> to close, but text must not start with > or ->
-        if (pos_ + 4 < text_.size()) {
-          char next = text_[pos_ + 4];
-          if (next == '>') {
-            // <!--> is a valid immediately-closed comment
-            pos_ = pos_ + 5;
-            return HtmlInline(text_.substr(start, pos_ - start));
-          }
-          if (next == '-' && pos_ + 5 < text_.size() &&
-              text_[pos_ + 5] == '>') {
-            // <!---> is a valid immediately-closed comment
-            pos_ = pos_ + 6;
-            return HtmlInline(text_.substr(start, pos_ - start));
-          }
-          // Normal comment: find -->
-          end = text_.find("-->", pos_ + 4);
-          if (end != std::string_view::npos) {
-            pos_ = end + 3;
-            return HtmlInline(text_.substr(start, pos_ - start));
-          }
-        } else if (pos_ + 4 == text_.size()) {
-          // Just "<!--" at end - not a valid comment, leave as text
-        }
-      }
-      if (text_.substr(pos_).starts_with("<![CDATA[")) {
-        end = text_.find("]]>", pos_ + 9);
-        if (end != std::string_view::npos) {
-          pos_ = end + 3;
-          return HtmlInline(text_.substr(start, pos_ - start));
-        }
-      }
-      if (text_.substr(pos_).starts_with("<?")) {
-        end = text_.find("?>", pos_ + 2);
-        if (end != std::string_view::npos) {
-          pos_ = end + 2;
-          return HtmlInline(text_.substr(start, pos_ - start));
-        }
-      }
-      if (text_.substr(pos_).starts_with("<!") && end + 1 < text_.size() &&
-          std::isupper(static_cast<unsigned char>(text_[end + 1]))) {
-        end = text_.find('>', pos_ + 2);
-        if (end != std::string_view::npos) {
-          pos_ = end + 1;
-          return HtmlInline(text_.substr(start, pos_ - start));
-        }
-      }
-      return std::nullopt;
-    }
-
-    // Parse tag name
-    while (end < text_.size() &&
-           (std::isalnum(static_cast<unsigned char>(text_[end])) ||
-            text_[end] == '-')) {
-      ++end;
-    }
-
-    // Skip attributes and find closing - must follow HTML tag syntax
-    // After tag name, expect whitespace, /, or > - anything else is invalid
-    // For closing tags, only whitespace and > are allowed (no attributes)
-    bool seen_whitespace = false;
-    while (end < text_.size()) {
-      char c = text_[end];
-      if (c == '>') {
-        pos_ = end + 1;
-        return HtmlInline(text_.substr(start, pos_ - start));
-      } else if (is_closing) {
-        // Closing tags: only whitespace allowed before >
-        if (c == ' ' || c == '\t' || c == '\n') {
-          ++end;
-        } else {
-          return std::nullopt;  // Invalid char in closing tag
-        }
-      } else if (c == '/') {
-        // Self-closing: must be followed by >
-        if (end + 1 < text_.size() && text_[end + 1] == '>') {
-          pos_ = end + 2;
-          return HtmlInline(text_.substr(start, pos_ - start));
-        }
-        return std::nullopt;  // / not followed by >
-      } else if (c == ' ' || c == '\t' || c == '\n') {
-        seen_whitespace = true;
-        ++end;
-      } else if (seen_whitespace &&
-                 (std::isalpha(static_cast<unsigned char>(c)) || c == '_' ||
-                  c == ':')) {
-        // Start of attribute name (must be preceded by whitespace)
-        seen_whitespace = false;  // Reset - need whitespace before next attr
-        ++end;
-        while (end < text_.size()) {
-          char ac = text_[end];
-          if (std::isalnum(static_cast<unsigned char>(ac)) || ac == '_' ||
-              ac == ':' || ac == '.' || ac == '-') {
-            ++end;
-          } else {
-            break;
-          }
-        }
-        // Optional attribute value
-        // Skip whitespace
-        while (end < text_.size() && (text_[end] == ' ' || text_[end] == '\t' ||
-                                      text_[end] == '\n')) {
-          seen_whitespace = true;
-          ++end;
-        }
-        if (end < text_.size() && text_[end] == '=') {
-          ++end;
-          // Skip whitespace
-          while (
-              end < text_.size() &&
-              (text_[end] == ' ' || text_[end] == '\t' || text_[end] == '\n')) {
-            ++end;
-          }
-          if (end >= text_.size()) [[unlikely]]
-            return std::nullopt;
-          if (text_[end] == '"' || text_[end] == '\'') {
-            char quote = text_[end];
-            ++end;
-            while (end < text_.size() && text_[end] != quote) {
-              ++end;
-            }
-            if (end >= text_.size()) [[unlikely]]
-              return std::nullopt;
-            ++end;
-          } else {
-            // Unquoted value - no spaces, quotes, =, <, >, or `
-            while (end < text_.size()) {
-              char vc = text_[end];
-              if (vc == ' ' || vc == '\t' || vc == '\n' || vc == '"' ||
-                  vc == '\'' || vc == '=' || vc == '<' || vc == '>' ||
-                  vc == '`') {
-                break;
-              }
-              ++end;
-            }
-          }
-        }
-      } else {
-        // Invalid character in tag
-        return std::nullopt;
-      }
-    }
-
-    return std::nullopt;
-  }
-
-  std::optional<std::pair<std::pmr::string, std::pmr::string>>
-  TryParseLinkTail() {
-    if (pos_ >= text_.size()) [[unlikely]]
-      return std::nullopt;
-
-    // Inline link: (destination "title")
-    if (text_[pos_] == '(') {
-      ++pos_;
-      SkipWhitespace();
-
-      std::pmr::string destination;
-      std::pmr::string title;
-
-      // Parse destination
-      if (pos_ < text_.size() && text_[pos_] == '<') {
-        // Angle-bracketed destination
-        ++pos_;
-        size_t dest_start = pos_;
-        while (pos_ < text_.size() && text_[pos_] != '>' &&
-               text_[pos_] != '\n') {
-          if (text_[pos_] == '\\' && pos_ + 1 < text_.size()) {
-            ++pos_;
-          }
-          ++pos_;
-        }
-        if (pos_ >= text_.size() || text_[pos_] != '>') [[unlikely]]
-          return std::nullopt;
-        destination = detail::DecodeEscapesAndEntities(
-            text_.substr(dest_start, pos_ - dest_start));
-        ++pos_;
-      } else if (pos_ < text_.size() && text_[pos_] != ')') {
-        // Regular destination - only ASCII space/tab/newline are separators
-        size_t dest_start = pos_;
-        int paren_depth = 0;
-        while (pos_ < text_.size() && text_[pos_] != ' ' &&
-               text_[pos_] != '\t' && text_[pos_] != '\n' &&
-               text_[pos_] != '\r') {
-          if (text_[pos_] == '(') {
-            ++paren_depth;
-          } else if (text_[pos_] == ')') {
-            if (paren_depth == 0) break;
-            --paren_depth;
-          } else if (text_[pos_] == '\\' && pos_ + 1 < text_.size()) {
-            ++pos_;
-          }
-          ++pos_;
-        }
-        destination = detail::DecodeEscapesAndEntities(
-            text_.substr(dest_start, pos_ - dest_start));
-      }
-
-      SkipWhitespace();
-
-      // Parse optional title
-      if (pos_ < text_.size() &&
-          (text_[pos_] == '"' || text_[pos_] == '\'' || text_[pos_] == '(')) {
-        char close_char = text_[pos_] == '(' ? ')' : text_[pos_];
-        ++pos_;
-        size_t title_start = pos_;
-        while (pos_ < text_.size() && text_[pos_] != close_char) {
-          if (text_[pos_] == '\\' && pos_ + 1 < text_.size()) {
-            ++pos_;
-          }
-          ++pos_;
-        }
-        if (pos_ >= text_.size()) [[unlikely]]
-          return std::nullopt;
-        title = detail::DecodeEscapesAndEntities(
-            text_.substr(title_start, pos_ - title_start));
-        ++pos_;
-        SkipWhitespace();
-      }
-
-      if (pos_ >= text_.size() || text_[pos_] != ')') [[unlikely]]
-        return std::nullopt;
-      ++pos_;
-
-      return std::make_pair(detail::EncodeUrl(destination), title);
-    }
-
-    // Reference link: [label] or []
-    if (text_[pos_] == '[') {
-      ++pos_;
-      size_t label_start = pos_;
-      int bracket_depth = 1;
-      while (pos_ < text_.size() && bracket_depth > 0) {
-        if (text_[pos_] == '[') {
-          ++bracket_depth;
-        } else if (text_[pos_] == ']') {
-          --bracket_depth;
-        } else if (text_[pos_] == '\\' && pos_ + 1 < text_.size()) {
-          ++pos_;
-        }
-        if (bracket_depth > 0) ++pos_;
-      }
-
-      if (pos_ >= text_.size()) [[unlikely]]
-        return std::nullopt;
-
-      std::pmr::string label(text_.substr(label_start, pos_ - label_start));
-      ++pos_;
-
-      if (label.empty()) [[unlikely]] {
-        // Collapsed reference - label comes from link text
-        return std::nullopt;  // Need to look up later
-      }
-
-      return LookupReference(label);
-    }
-
-    return std::nullopt;
-  }
-
-  std::optional<std::pair<std::pmr::string, std::pmr::string>> LookupReference(
-      std::string_view label) {
-    if (!link_references_) [[unlikely]]
-      return std::nullopt;
-
-    std::pmr::string normalized = detail::NormalizeLinkLabel(label);
-    auto it = link_references_->find(normalized);
-    if (it != link_references_->end()) {
-      return it->second;
-    }
-    return std::nullopt;
-  }
-
-  void SkipWhitespace() {
-    while (pos_ < text_.size() &&
-           (text_[pos_] == ' ' || text_[pos_] == '\t' || text_[pos_] == '\n' ||
-            text_[pos_] == '\r')) {
-      ++pos_;
-    }
-  }
-
-  // Get alt text from a vector of InlineNodeIds (nodes already in pool)
-  std::pmr::string GetAltTextFromIds(
-      const std::pmr::vector<InlineNodeId>& node_ids) {
-    std::pmr::string result;
-    for (InlineNodeId id : node_ids) {
-      const auto& node = (*inline_pool_)[id];
-      std::visit(
-          [&result, this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Text>) {
-              result += arg.content;
-            } else if constexpr (std::is_same_v<T, Code>) {
-              result += arg.content;
-            } else if constexpr (std::is_same_v<T, SoftBreak>) {
-              result += ' ';
-            } else if constexpr (std::is_same_v<T, HardBreak>) {
-              result += ' ';
-            } else if constexpr (std::is_same_v<T, Emphasis>) {
-              result += GetAltTextFromIds(arg.children);
-            } else if constexpr (std::is_same_v<T, Strong>) {
-              result += GetAltTextFromIds(arg.children);
-            } else if constexpr (std::is_same_v<T, Link>) {
-              result += GetAltTextFromIds(arg.children);
-            } else if constexpr (std::is_same_v<T, Image>) {
-              result += arg.alt_text;
-            }
-          },
-          node);
-    }
-    return result;
-  }
-
-  // Get alt text from a vector of local InlineNodes (not yet in pool)
-  std::pmr::string GetAltText(const std::pmr::vector<InlineNode>& nodes) {
-    std::pmr::string result;
-    for (const auto& node : nodes) {
-      std::visit(
-          [&result, this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Text>) {
-              result += arg.content;
-            } else if constexpr (std::is_same_v<T, Code>) {
-              result += arg.content;
-            } else if constexpr (std::is_same_v<T, SoftBreak>) {
-              result += ' ';
-            } else if constexpr (std::is_same_v<T, HardBreak>) {
-              result += ' ';
-            } else if constexpr (std::is_same_v<T, Emphasis>) {
-              result += GetAltTextFromIds(arg.children);
-            } else if constexpr (std::is_same_v<T, Strong>) {
-              result += GetAltTextFromIds(arg.children);
-            } else if constexpr (std::is_same_v<T, Link>) {
-              result += GetAltTextFromIds(arg.children);
-            } else if constexpr (std::is_same_v<T, Image>) {
-              result += arg.alt_text;
-            }
-          },
-          node);
-    }
-    return result;
-  }
-
-  void ProcessEmphasis(std::pmr::vector<InlineNode>& nodes,
-                       std::pmr::vector<DelimiterNode>& delimiters) {
-    if (delimiters.empty()) [[unlikely]]
-      return;
-
-    // Process emphasis using the algorithm from CommonMark spec
-    size_t closer_idx = 0;
-    while (closer_idx < delimiters.size()) {
-      auto& closer = delimiters[closer_idx];
-
-      if (!closer.can_close || !closer.active ||
-          (closer.delimiter != '*' && closer.delimiter != '_')) {
-        ++closer_idx;
-        continue;
-      }
-
-      // Find opener
-      bool found_opener = false;
-      for (size_t opener_idx = closer_idx; opener_idx > 0; --opener_idx) {
-        auto& opener = delimiters[opener_idx - 1];
-
-        if (!opener.can_open || !opener.active ||
-            opener.delimiter != closer.delimiter) {
-          continue;
-        }
-
-        // Check if sum of counts is multiple of 3 (special rule)
-        if ((opener.can_open && opener.can_close) ||
-            (closer.can_open && closer.can_close)) {
-          if ((opener.count + closer.count) % 3 == 0 && opener.count % 3 != 0 &&
-              closer.count % 3 != 0) {
-            continue;
-          }
-        }
-
-        found_opener = true;
-
-        // Determine emphasis type
-        bool is_strong = opener.count >= 2 && closer.count >= 2;
-        size_t delim_count = is_strong ? 2 : 1;
-
-        // Build emphasis node - reserve capacity to avoid reallocations
-        std::pmr::vector<InlineNode> content;
-        content.reserve(closer.pos - opener.pos - 1);
-        for (size_t i = opener.pos + 1; i < closer.pos; ++i) {
-          content.push_back(std::move(nodes[i]));
-        }
-
-        // Create emphasis node - convert children to pool IDs
-        InlineNode emph_node;
-        if (is_strong) {
-          Strong strong;
-          strong.children = NodesToIds(content);
-          emph_node = std::move(strong);
-        } else {
-          Emphasis em;
-          em.children = NodesToIds(content);
-          emph_node = std::move(em);
-        }
-
-        // Update opener text - delimiters consumed from the END of opener run
-        // Remaining delimiters are at the START of the original view
-        if (opener.count > delim_count) {
-          auto& opener_content = std::get<Text>(nodes[opener.pos]).content;
-          opener_content = opener_content.substr(0, opener.count - delim_count);
-          opener.count -= delim_count;
-        } else {
-          nodes[opener.pos] = Text("");
-          opener.active = false;
-        }
-
-        // Update closer text - delimiters consumed from the BEGINNING of closer
-        // run Remaining delimiters are at the END of the original view
-        if (closer.count > delim_count) {
-          auto& closer_content = std::get<Text>(nodes[closer.pos]).content;
-          closer_content = closer_content.substr(delim_count);
-          closer.count -= delim_count;
-        } else {
-          nodes[closer.pos] = Text("");
-          closer.active = false;
-        }
-
-        // Insert emphasis node, removing the content in between
-        // Reserve capacity: opener nodes + 1 emph node + nodes after closer
-        std::pmr::vector<InlineNode> new_nodes;
-        new_nodes.reserve(opener.pos + 1 + 1 + (nodes.size() - closer.pos));
-        for (size_t i = 0; i <= opener.pos; ++i) {
-          new_nodes.push_back(std::move(nodes[i]));
-        }
-        new_nodes.push_back(std::move(emph_node));
-        for (size_t i = closer.pos; i < nodes.size(); ++i) {
-          new_nodes.push_back(std::move(nodes[i]));
-        }
-
-        // Adjust positions in delimiter stack
-        size_t removed = closer.pos - opener.pos - 1;
-        for (auto& d : delimiters) {
-          if (d.pos > opener.pos && d.pos < closer.pos) {
-            d.active = false;
-          } else if (d.pos >= closer.pos) {
-            d.pos -= removed;
-            d.pos += 1;  // Account for inserted emphasis node
-          }
-        }
-
-        nodes = std::move(new_nodes);
-        break;
-      }
-
-      if (!found_opener) {
-        ++closer_idx;
-      }
-    }
-
-    // Remove empty text nodes in-place (avoids extra vector allocation)
-    auto new_end =
-        std::remove_if(nodes.begin(), nodes.end(), [](const InlineNode& node) {
-          if (auto* text = std::get_if<Text>(&node)) {
-            return text->content.empty();
-          }
-          return false;
-        });
-    nodes.erase(new_end, nodes.end());
-  }
-};
-
-// =============================================================================
-// Block Parser
+// Parser and Renderer Classes
 // =============================================================================
 
 class BlockParser {
  public:
   Document Parse(std::string_view input) {
-    Document doc;
-    doc_ = &doc;
-    // Use LineBuffer for cache-friendly line storage (contiguous offsets)
-    lines_ = std::make_unique<detail::LineBuffer>(input);
-    line_idx_ = 0;
-    parent_link_refs_ = &doc.link_references;
-
-    // First pass: extract link reference definitions
-    ExtractLinkReferences(doc);
-
-    // Second pass: parse blocks
-    line_idx_ = 0;
-    ParseBlocks(doc.children);
-
-    // Third pass: parse inlines
-    InlineParser inline_parser(&doc.link_references, &doc.string_storage,
-                               &doc.inline_nodes);
-    ParseInlines(doc.children, inline_parser);
-
-    return doc;
-  }
-
- private:
-  // LineBuffer provides cache-friendly storage: contiguous offset array
-  // pointing into single buffer, vs vector<string> with many allocations
-  std::unique_ptr<detail::LineBuffer> lines_;
-  size_t line_idx_ = 0;
-  LinkRefMap* parent_link_refs_ = nullptr;
-  Document* doc_ = nullptr;
-
-  // Transfer blocks from a nested document to the parent's pool and return IDs
-  // Also transfers inline nodes, string storage, and remaps their IDs
-  std::pmr::vector<BlockNodeId> TransferFromNestedDoc(Document& nested_doc) {
-    // Transfer string_storage by COPYING to preserve string_view validity.
-    // SSO strings have data inside the object, so moving would invalidate
-    // views. We need to record how many strings we're copying to calculate new
-    // indices.
-    size_t string_storage_base = doc_->string_storage.size();
-    for (const auto& s : nested_doc.string_storage) {
-      doc_->string_storage.push_back(s);  // COPY, not move
-    }
-
-    // Helper to update a string_view to point to the new string location
-    auto update_string_view = [&](std::string_view& sv) {
-      const char* sv_data = sv.data();
-      // Find the original string this view points into
-      for (size_t i = 0; i < nested_doc.string_storage.size(); ++i) {
-        const auto& old_str = nested_doc.string_storage[i];
-        if (sv_data >= old_str.data() &&
-            sv_data < old_str.data() + old_str.size()) {
-          // Found it - compute offset and update to new location
-          size_t offset = sv_data - old_str.data();
-          const auto& new_str = doc_->string_storage[string_storage_base + i];
-          sv = std::string_view(new_str.data() + offset, sv.size());
-          return;
-        }
-      }
-    };
-
-    // First, transfer all inline nodes from nested to parent and build ID map
-    std::pmr::vector<InlineNodeId> inline_id_map;
-    inline_id_map.reserve(nested_doc.inline_nodes.size());
-    for (auto& inline_node : nested_doc.inline_nodes) {
-      // Update string_views in Text/HtmlInline nodes before moving
-      // (Code has pmr::string, not string_view, so it doesn't need updating)
-      std::visit(
-          [&](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Text>) {
-              update_string_view(node.content);
-            } else if constexpr (std::is_same_v<T, HtmlInline>) {
-              update_string_view(node.content);
-            }
-          },
-          inline_node);
-      InlineNodeId new_id =
-          static_cast<InlineNodeId>(doc_->inline_nodes.size());
-      doc_->inline_nodes.push_back(std::move(inline_node));
-      inline_id_map.push_back(new_id);
-    }
-
-    // Helper to remap inline IDs in a vector
-    auto remap_inline_ids = [&](std::pmr::vector<InlineNodeId>& ids) {
-      for (auto& id : ids) {
-        id = inline_id_map[id];
-      }
-    };
-
-    // Remap inline IDs in nested inline nodes (for Emphasis/Strong/Link
-    // children) These were just moved to doc_->inline_nodes
-    size_t start_idx = doc_->inline_nodes.size() - inline_id_map.size();
-    for (size_t i = start_idx; i < doc_->inline_nodes.size(); ++i) {
-      std::visit(
-          [&](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Emphasis> ||
-                          std::is_same_v<T, Strong> ||
-                          std::is_same_v<T, Link>) {
-              remap_inline_ids(node.children);
-            }
-          },
-          doc_->inline_nodes[i]);
-    }
-
-    // First, transfer nested block_nodes (for nested BlockQuotes/ListItems)
-    // Build block_id_map so we can remap IDs in Lists/BlockQuotes
-    std::pmr::vector<BlockNodeId> block_id_map;
-    block_id_map.reserve(nested_doc.block_nodes.size());
-    for (auto& nested_block : nested_doc.block_nodes) {
-      // Remap inline IDs in nested blocks
-      std::visit(
-          [&](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph> ||
-                          std::is_same_v<T, Heading>) {
-              remap_inline_ids(node.children);
-            }
-          },
-          nested_block);
-      BlockNodeId new_id = doc_->AddBlock(std::move(nested_block));
-      block_id_map.push_back(new_id);
-    }
-
-    // Helper to remap block IDs using block_id_map
-    auto remap_block_ids = [&](auto& block) {
-      std::visit(
-          [&](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, BlockQuote>) {
-              for (auto& id : node.children) {
-                if (id < block_id_map.size()) {
-                  id = block_id_map[id];
-                }
-              }
-            } else if constexpr (std::is_same_v<T, List>) {
-              for (auto& item : node.items) {
-                for (auto& id : item.children) {
-                  if (id < block_id_map.size()) {
-                    id = block_id_map[id];
-                  }
-                }
-              }
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              for (auto& id : node.children) {
-                if (id < block_id_map.size()) {
-                  id = block_id_map[id];
-                }
-              }
-            }
-          },
-          block);
-    };
-
-    // Remap block IDs in the transferred block_nodes
-    size_t block_start_idx = doc_->block_nodes.size() - block_id_map.size();
-    for (size_t i = block_start_idx; i < doc_->block_nodes.size(); ++i) {
-      remap_block_ids(doc_->block_nodes[i]);
-    }
-
-    // Now transfer blocks from nested_doc.children and remap their IDs
-    std::pmr::vector<BlockNodeId> block_ids;
-    block_ids.reserve(nested_doc.children.size());
-
-    for (auto& block : nested_doc.children) {
-      // Remap inline IDs in the block
-      std::visit(
-          [&](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph> ||
-                          std::is_same_v<T, Heading>) {
-              remap_inline_ids(node.children);
-            }
-          },
-          block);
-      // Remap block IDs in Lists/BlockQuotes
-      remap_block_ids(block);
-      block_ids.push_back(doc_->AddBlock(std::move(block)));
-    }
-
-    return block_ids;
-  }
-
-  bool AtEnd() const { return !lines_ || line_idx_ >= lines_->size(); }
-
-  std::string_view CurrentLine() const {
-    if (AtEnd()) return "";
-    return (*lines_)[line_idx_];
-  }
-
-  void Advance() {
-    if (!AtEnd()) ++line_idx_;
-  }
-
-  // Helper to find closing bracket accounting for escapes
-  size_t FindClosingBracket(std::string_view s, size_t start) {
-    for (size_t i = start; i < s.size(); ++i) {
-      if (s[i] == '\\' && i + 1 < s.size()) {
-        ++i;  // Skip escaped character
-      } else if (s[i] == ']') {
-        return i;
-      }
-    }
-    return std::string_view::npos;
-  }
-
-  // Check if brackets are balanced in a label string
-  bool IsLabelBracketsBalanced(std::string_view label) {
-    int depth = 0;
-    for (size_t i = 0; i < label.size(); ++i) {
-      if (label[i] == '\\' && i + 1 < label.size()) {
-        ++i;  // Skip escaped character
-        continue;
-      }
-      if (label[i] == '[') ++depth;
-      if (label[i] == ']') --depth;
-      if (depth < 0) [[unlikely]]
-        return false;
-    }
-    return depth == 0;
-  }
-
-  // Helper to parse destination with balanced parentheses
-  std::pair<std::pmr::string, size_t> ParseLinkDestination(std::string_view s) {
-    if (s.empty()) [[unlikely]]
-      return {"", 0};
-
-    if (s[0] == '<') {
-      // Angle-bracket destination
-      for (size_t i = 1; i < s.size(); ++i) {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-          ++i;
-        } else if (s[i] == '>') {
-          return {std::pmr::string(s.substr(1, i - 1)), i + 1};
-        } else if (s[i] == '<' || s[i] == '\n') [[unlikely]] {
-          return {"", 0};
-        }
-      }
-      return {"", 0};  // Unclosed angle bracket - unlikely
-    }
-
-    // Regular destination with balanced parentheses
-    int paren_depth = 0;
-    size_t end = 0;
-    while (end < s.size()) {
-      char c = s[end];
-      if (c == '\\' && end + 1 < s.size()) {
-        end += 2;
-      } else if (c == '(') {
-        ++paren_depth;
-        ++end;
-      } else if (c == ')') {
-        if (paren_depth == 0) break;
-        --paren_depth;
-        ++end;
-      } else if (detail::IsUnicodeWhitespace(c) || c < 0x20) {
-        break;
-      } else {
-        ++end;
-      }
-    }
-    if (paren_depth != 0) [[unlikely]]
-      return {"", 0};
-    return {std::pmr::string(s.substr(0, end)), end};
-  }
-
-  void ExtractLinkReferences(Document& doc) {
-    // Track fenced code block state
-    bool in_fenced_code = false;
-    char fence_char = 0;
-    size_t fence_length = 0;
-
-    // Track if previous line had content (to reject link refs after content)
-    bool prev_line_had_content = false;
-
-    while (!AtEnd()) {
-      std::string_view line = CurrentLine();
-      int indent = detail::CountIndent(line);
-      auto trimmed = detail::TrimLeft(line);
-
-      // Handle fenced code blocks - check for fence opening/closing
-      if (!in_fenced_code && indent < 4 && !trimmed.empty() &&
-          (trimmed[0] == '`' || trimmed[0] == '~')) {
-        char potential_fence = trimmed[0];
-        size_t potential_len = 0;
-        while (potential_len < trimmed.size() &&
-               trimmed[potential_len] == potential_fence) {
-          ++potential_len;
-        }
-        if (potential_len >= 3) {
-          // Check that backtick fence doesn't have backticks in info string
-          if (potential_fence == '~' ||
-              trimmed.substr(potential_len).find('`') ==
-                  std::string_view::npos) {
-            in_fenced_code = true;
-            fence_char = potential_fence;
-            fence_length = potential_len;
-            Advance();
-            continue;
-          }
-        }
-      }
-
-      if (in_fenced_code) {
-        // Check for closing fence
-        if (indent < 4 && !trimmed.empty() && trimmed[0] == fence_char) {
-          size_t close_len = 0;
-          while (close_len < trimmed.size() &&
-                 trimmed[close_len] == fence_char) {
-            ++close_len;
-          }
-          if (close_len >= fence_length) {
-            // Check rest is whitespace only
-            bool is_close = true;
-            for (size_t j = close_len; j < trimmed.size(); ++j) {
-              if (trimmed[j] != ' ' && trimmed[j] != '\t') {
-                is_close = false;
-                break;
-              }
-            }
-            if (is_close) {
-              in_fenced_code = false;
-            }
-          }
-        }
-        Advance();
-        continue;
-      }
-
-      // Skip indented lines (4+ spaces)
-      if (indent >= 4) {
-        prev_line_had_content = !detail::IsBlankLine(line);
-        Advance();
-        continue;
-      }
-
-      // Check for blank line - resets prev_line_had_content
-      if (detail::IsBlankLine(line)) {
-        prev_line_had_content = false;
-        Advance();
-        continue;
-      }
-
-      // Check for block-level elements that end a block (not continuable to
-      // paragraph) These reset prev_line_had_content to false
-      bool is_block_element = false;
-      if (trimmed.starts_with('#')) {
-        // ATX heading
-        size_t hash_count = 0;
-        while (hash_count < trimmed.size() && trimmed[hash_count] == '#')
-          ++hash_count;
-        if (hash_count <= 6 &&
-            (hash_count >= trimmed.size() || trimmed[hash_count] == ' ' ||
-             trimmed[hash_count] == '\t')) {
-          is_block_element = true;
-        }
-      }
-      if (!is_block_element && trimmed.starts_with('>')) {
-        is_block_element = true;  // Block quote
-      }
-      if (!is_block_element && trimmed.size() >= 3) {
-        // Check for thematic break
-        char first = trimmed[0];
-        if (first == '*' || first == '-' || first == '_') {
-          int count = 0;
-          bool valid = true;
-          for (char ch : trimmed) {
-            if (ch == first)
-              ++count;
-            else if (ch != ' ' && ch != '\t') {
-              valid = false;
-              break;
-            }
-          }
-          if (valid && count >= 3) is_block_element = true;
-        }
-      }
-
-      if (is_block_element) {
-        prev_line_had_content = false;
-        Advance();
-        continue;
-      }
-
-      // Link ref definitions cannot follow non-blank paragraph content
-      if (prev_line_had_content) {
-        prev_line_had_content = true;  // This line also has content
-        Advance();
-        continue;
-      }
-
-      if (!trimmed.starts_with('[')) {
-        prev_line_had_content = true;
-        Advance();
-        continue;
-      }
-
-      // Find closing bracket (handling escapes, may span multiple lines)
-      size_t start_line = line_idx_;
-      std::pmr::string label_raw;
-      std::string_view rest;
-      bool found_close = false;
-
-      // First check if closing bracket is on the same line
-      size_t close_bracket = FindClosingBracket(trimmed, 1);
-      if (close_bracket != std::string_view::npos &&
-          close_bracket + 1 < trimmed.size() &&
-          trimmed[close_bracket + 1] == ':') {
-        label_raw = std::pmr::string(trimmed.substr(1, close_bracket - 1));
-        rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
-        found_close = true;
-        Advance();
-      } else {
-        // Try multi-line label (label can span multiple lines)
-        label_raw = std::pmr::string(trimmed.substr(1));  // Content after '['
-        Advance();
-
-        // Collect lines until we find ']:' (limit to reasonable number of
-        // lines)
-        int lines_collected = 0;
-        while (!AtEnd() && lines_collected < 50) {
-          std::string_view next_line = CurrentLine();
-          auto next_trimmed = detail::TrimLeft(next_line);
-
-          // Look for ]: at the start of a line (allowing leading whitespace)
-          size_t colon_pos = next_trimmed.find("]:");
-          if (colon_pos != std::string_view::npos) {
-            // Found it - check if there's no unescaped ] before this position
-            bool valid = true;
-            for (size_t j = 0; j < colon_pos; ++j) {
-              if (next_trimmed[j] == '\\' && j + 1 < colon_pos) {
-                ++j;  // Skip escaped char
-              } else if (next_trimmed[j] == ']') {
-                valid = false;  // Unmatched ] before ]:
-                break;
-              }
-            }
-            if (valid) {
-              label_raw += '\n';
-              label_raw += std::pmr::string(next_trimmed.substr(0, colon_pos));
-              rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
-              found_close = true;
-              Advance();
-              break;
-            }
-          }
-
-          // Check for blank line - that ends the attempt
-          if (detail::IsBlankLine(next_line)) {
-            break;
-          }
-
-          // Continue collecting label content
-          label_raw += '\n';
-          label_raw += std::pmr::string(next_trimmed);
-          Advance();
-          ++lines_collected;
-        }
-      }
-
-      if (!found_close) {
-        line_idx_ = start_line;
-        prev_line_had_content = true;
-        Advance();
-        continue;
-      }
-
-      // Check that label has balanced brackets
-      if (!IsLabelBracketsBalanced(label_raw)) {
-        line_idx_ = start_line;
-        prev_line_had_content = true;
-        Advance();
-        continue;
-      }
-
-      // Normalize label for matching (WITHOUT decoding escapes per CommonMark
-      // spec)
-      std::pmr::string normalized = detail::NormalizeLinkLabel(label_raw);
-      if (normalized.empty()) [[unlikely]] {
-        line_idx_ = start_line;
-        prev_line_had_content = true;
-        Advance();
-        continue;
-      }
-
-      // Destination might be on next line (no indentation required)
-      if (rest.empty() || detail::IsBlankLine(rest)) {
-        if (AtEnd()) {
-          line_idx_ = start_line;
-          prev_line_had_content = true;
-          Advance();
-          continue;
-        }
-        std::string_view next_line = CurrentLine();
-        if (detail::IsBlankLine(next_line)) {
-          line_idx_ = start_line;
-          prev_line_had_content = true;
-          Advance();
-          continue;
-        }
-        rest = detail::TrimLeft(next_line);
-        Advance();
-      }
-
-      // Parse destination
-      auto [dest_raw, dest_len] = ParseLinkDestination(rest);
-      if (dest_raw.empty() && dest_len == 0 && !rest.empty() &&
-          rest[0] != '<') {
-        line_idx_ = start_line;
-        prev_line_had_content = true;
-        Advance();
-        continue;
-      }
-      std::pmr::string destination = detail::DecodeEscapesAndEntities(dest_raw);
-      auto rest_after_dest = rest.substr(dest_len);
-      bool has_whitespace_before_title =
-          rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-      rest = detail::TrimLeft(rest_after_dest);
-
-      // Parse optional title (may be on same line or next line)
-      std::pmr::string title;
-      bool title_valid = true;
-      bool title_on_new_line = false;
-      size_t pre_title_line = line_idx_;
-
-      if (rest.empty() && !AtEnd()) {
-        std::string_view next_line = CurrentLine();
-        // Title can be on next line if next line starts with title char
-        auto trimmed_next = detail::TrimLeft(next_line);
-        if (!detail::IsBlankLine(next_line) &&
-            (trimmed_next.size() > 0 &&
-             (trimmed_next[0] == '"' || trimmed_next[0] == '\'' ||
-              trimmed_next[0] == '('))) {
-          title_on_new_line = true;
-          rest = trimmed_next;
-          Advance();
-        }
-      }
-
-      if (!rest.empty() &&
-          (rest[0] == '"' || rest[0] == '\'' || rest[0] == '(')) {
-        // Title must be separated from destination by whitespace (or be on new
-        // line)
-        if (!title_on_new_line && !has_whitespace_before_title) {
-          title_valid = false;
-        } else {
-          char open_char = rest[0];
-          char close_char = (open_char == '(') ? ')' : open_char;
-          std::pmr::string title_content;
-          size_t i = 1;
-
-          // Title can span multiple lines
-          while (title_valid) {
-            while (i < rest.size()) {
-              if (rest[i] == '\\' && i + 1 < rest.size()) {
-                title_content += rest[i];
-                title_content += rest[i + 1];
-                i += 2;
-              } else if (rest[i] == close_char) {
-                // Found closing - rest must be whitespace only
-                auto after = detail::TrimLeft(rest.substr(i + 1));
-                if (!after.empty()) {
-                  title_valid = false;
-                } else {
-                  title = detail::DecodeEscapesAndEntities(title_content);
-                }
-                goto title_done;
-              } else if (rest[i] == '\n') {
-                title_content += rest[i];
-                ++i;
-              } else {
-                title_content += rest[i];
-                ++i;
-              }
-            }
-            // Continue to next line
-            if (AtEnd()) {
-              title_valid = false;
-              break;
-            }
-            std::string_view next_line = CurrentLine();
-            if (detail::IsBlankLine(next_line)) {
-              title_valid = false;
-              break;
-            }
-            title_content += '\n';
-            rest = next_line;
-            i = 0;
-            Advance();
-          }
-        title_done:;
-        }  // close else block for whitespace check
-      } else if (!rest.empty()) {
-        // Non-whitespace after destination with no title
-        title_valid = false;
-      }
-
-      // If destination parsing returned length 0 (not angle brackets) and no
-      // destination, it's invalid But angle bracket destinations like <>
-      // returning empty string with length > 0 are valid
-      if (dest_raw.empty() && dest_len == 0) {
-        line_idx_ = start_line;
-        prev_line_had_content = true;
-        Advance();
-        continue;
-      }
-
-      // If title parsing failed but was on a new line, roll back just the title
-      // line and accept the link ref without a title
-      if (!title_valid && title_on_new_line) {
-        line_idx_ = pre_title_line;
-        title.clear();
-      } else if (!title_valid) {
-        // Title on same line failed - invalid link ref
-        line_idx_ = start_line;
-        prev_line_had_content = true;
-        Advance();
-        continue;
-      }
-
-      // Only add if not already defined
-      if (doc.link_references.find(normalized) == doc.link_references.end()) {
-        doc.link_references[normalized] = {detail::EncodeUrl(destination),
-                                           title};
-      }
-      // After successful link ref extraction, next line starts fresh
-      prev_line_had_content = false;
-    }
-    // Reset for block parsing
-    line_idx_ = 0;
-  }
-
-  void ParseBlocks(std::pmr::vector<BlockNode>& blocks) {
-    while (!AtEnd()) {
-      std::string_view line = CurrentLine();
-
-      // Skip blank lines
-      if (detail::IsBlankLine(line)) {
-        Advance();
-        continue;
-      }
-
-      // Check for various block types
-      if (auto block = TryParseThematicBreak()) {
-        blocks.push_back(std::move(*block));
-        continue;
-      }
-
-      if (auto block = TryParseAtxHeading()) {
-        blocks.push_back(std::move(*block));
-        continue;
-      }
-
-      if (auto block = TryParseFencedCodeBlock()) {
-        blocks.push_back(std::move(*block));
-        continue;
-      }
-
-      if (auto block = TryParseHtmlBlock()) {
-        blocks.push_back(std::move(*block));
-        continue;
-      }
-
-      if (auto block = TryParseBlockQuote()) {
-        blocks.push_back(std::move(*block));
-        continue;
-      }
-
-      if (auto block = TryParseList()) {
-        blocks.push_back(std::move(*block));
-        continue;
-      }
-
-      if (auto block = TryParseIndentedCodeBlock()) {
-        blocks.push_back(std::move(*block));
-        continue;
-      }
-
-      // Check for link reference definition (skip it, already extracted)
-      if (TrySkipLinkReferenceDefinition()) {
-        continue;
-      }
-
-      // Default: paragraph (may include setext heading)
-      auto para = ParseParagraph();
-      blocks.push_back(std::move(para));
-    }
-  }
-
-  bool TrySkipLinkReferenceDefinition() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent >= 4) return false;
-
-    auto trimmed = detail::TrimLeft(line);
-    if (!trimmed.starts_with('[')) return false;
-
-    // Find closing bracket (handling escapes, may span multiple lines)
-    size_t start_line = line_idx_;
-    std::pmr::string label_raw;
-    std::string_view rest;
-    bool found_close = false;
-
-    // First check if closing bracket is on the same line
-    size_t close_bracket = FindClosingBracket(trimmed, 1);
-    if (close_bracket != std::string_view::npos &&
-        close_bracket + 1 < trimmed.size() &&
-        trimmed[close_bracket + 1] == ':') {
-      label_raw = std::pmr::string(trimmed.substr(1, close_bracket - 1));
-      rest = detail::TrimLeft(trimmed.substr(close_bracket + 2));
-      found_close = true;
-      Advance();
-    } else {
-      // Try multi-line label
-      label_raw = std::pmr::string(trimmed.substr(1));
-      Advance();
-
-      int lines_collected = 0;
-      while (!AtEnd() && lines_collected < 50) {
-        std::string_view next_line = CurrentLine();
-        auto next_trimmed = detail::TrimLeft(next_line);
-
-        size_t colon_pos = next_trimmed.find("]:");
-        if (colon_pos != std::string_view::npos) {
-          bool valid = true;
-          for (size_t j = 0; j < colon_pos; ++j) {
-            if (next_trimmed[j] == '\\' && j + 1 < colon_pos) {
-              ++j;
-            } else if (next_trimmed[j] == ']') {
-              valid = false;
-              break;
-            }
-          }
-          if (valid) {
-            label_raw += '\n';
-            label_raw += std::pmr::string(next_trimmed.substr(0, colon_pos));
-            rest = detail::TrimLeft(next_trimmed.substr(colon_pos + 2));
-            found_close = true;
-            Advance();
-            break;
-          }
-        }
-
-        if (detail::IsBlankLine(next_line)) {
-          break;
-        }
-
-        label_raw += '\n';
-        label_raw += std::pmr::string(next_trimmed);
-        Advance();
-        ++lines_collected;
-      }
-    }
-
-    if (!found_close) {
-      line_idx_ = start_line;
-      return false;
-    }
-
-    // Check that label has balanced brackets
-    if (!IsLabelBracketsBalanced(label_raw)) {
-      line_idx_ = start_line;
-      return false;
-    }
-
-    std::pmr::string normalized = detail::NormalizeLinkLabel(label_raw);
-    if (normalized.empty()) [[unlikely]] {
-      line_idx_ = start_line;
-      return false;
-    }
-
-    // Destination might be on next line (no indentation required)
-    if (rest.empty() || detail::IsBlankLine(rest)) {
-      if (AtEnd()) {
-        line_idx_ = start_line;
-        return false;
-      }
-      std::string_view next_line = CurrentLine();
-      if (detail::IsBlankLine(next_line)) {
-        line_idx_ = start_line;
-        return false;
-      }
-      rest = detail::TrimLeft(next_line);
-      Advance();
-    }
-
-    // Parse destination
-    auto [dest_raw, dest_len] = ParseLinkDestination(rest);
-    if (dest_raw.empty() && dest_len == 0 && !rest.empty() && rest[0] != '<') {
-      line_idx_ = start_line;
-      return false;
-    }
-    auto rest_after_dest = rest.substr(dest_len);
-    bool has_whitespace_before_title =
-        rest_after_dest.size() != detail::TrimLeft(rest_after_dest).size();
-    rest = detail::TrimLeft(rest_after_dest);
-
-    // Parse optional title (may be on next line)
-    bool title_valid = true;
-    bool title_on_new_line = false;
-    size_t pre_title_line = line_idx_;
-
-    if (rest.empty() && !AtEnd()) {
-      std::string_view next_line = CurrentLine();
-      auto trimmed_next = detail::TrimLeft(next_line);
-      if (!detail::IsBlankLine(next_line) &&
-          (trimmed_next.size() > 0 &&
-           (trimmed_next[0] == '"' || trimmed_next[0] == '\'' ||
-            trimmed_next[0] == '('))) {
-        title_on_new_line = true;
-        rest = trimmed_next;
-        Advance();
-      }
-    }
-
-    if (!rest.empty() &&
-        (rest[0] == '"' || rest[0] == '\'' || rest[0] == '(')) {
-      // Title must be separated from destination by whitespace (or be on new
-      // line)
-      if (!title_on_new_line && !has_whitespace_before_title) {
-        title_valid = false;
-      } else {
-        char open_char = rest[0];
-        char close_char = (open_char == '(') ? ')' : open_char;
-        size_t i = 1;
-
-        while (title_valid) {
-          while (i < rest.size()) {
-            if (rest[i] == '\\' && i + 1 < rest.size()) {
-              i += 2;
-            } else if (rest[i] == close_char) {
-              auto after = detail::TrimLeft(rest.substr(i + 1));
-              if (!after.empty()) {
-                title_valid = false;
-              }
-              goto skip_title_done;
-            } else {
-              ++i;
-            }
-          }
-          if (AtEnd()) {
-            title_valid = false;
-            break;
-          }
-          std::string_view next_line = CurrentLine();
-          if (detail::IsBlankLine(next_line)) {
-            title_valid = false;
-            break;
-          }
-          rest = next_line;
-          i = 0;
-          Advance();
-        }
-      skip_title_done:;
-      }  // close else block for whitespace check
-    } else if (!rest.empty()) {
-      title_valid = false;
-    }
-
-    // If title failed but was on a new line, roll back just title and accept
-    // without title
-    if (!title_valid && title_on_new_line) {
-      line_idx_ = pre_title_line;
-    } else if (!title_valid) {
-      line_idx_ = start_line;
-      return false;
-    }
-
-    return true;
-  }
-
-  std::optional<ThematicBreak> TryParseThematicBreak() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent >= 4) [[unlikely]]
-      return std::nullopt;
-
-    auto trimmed = detail::TrimLeft(line);
-    if (trimmed.empty()) [[unlikely]]
-      return std::nullopt;
-
-    char marker = trimmed[0];
-    if (marker != '-' && marker != '*' && marker != '_') [[unlikely]]
-      return std::nullopt;
-
-    int count = 0;
-    for (char c : trimmed) {
-      if (c == marker) {
-        ++count;
-      } else if (c != ' ' && c != '\t') {
-        return std::nullopt;
-      }
-    }
-
-    if (count >= 3) {
-      Advance();
-      return ThematicBreak{};
-    }
-
-    return std::nullopt;
-  }
-
-  std::optional<Heading> TryParseAtxHeading() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent >= 4) [[unlikely]]
-      return std::nullopt;
-
-    auto trimmed = detail::TrimLeft(line);
-    if (trimmed.empty() || trimmed[0] != '#') [[unlikely]]
-      return std::nullopt;
-
-    int level = 0;
-    size_t i = 0;
-    while (i < trimmed.size() && trimmed[i] == '#') {
-      ++level;
-      ++i;
-    }
-
-    if (level > 6) [[unlikely]]
-      return std::nullopt;
-    if (i < trimmed.size() && trimmed[i] != ' ' && trimmed[i] != '\t') {
-      return std::nullopt;
-    }
-
-    // Skip space after #'s
-    while (i < trimmed.size() && (trimmed[i] == ' ' || trimmed[i] == '\t')) {
-      ++i;
-    }
-
-    // Get content (strip trailing #'s)
-    std::pmr::string content(trimmed.substr(i));
-
-    // Remove trailing #'s (preceded by spaces)
-    while (!content.empty()) {
-      size_t last_non_space = content.find_last_not_of(" \t");
-      if (last_non_space == std::string::npos) {
-        content.clear();
-        break;
-      }
-      if (content[last_non_space] == '#') {
-        // Check if preceded by space or at beginning
-        size_t hash_start = last_non_space;
-        while (hash_start > 0 && content[hash_start - 1] == '#') {
-          --hash_start;
-        }
-        if (hash_start == 0 || content[hash_start - 1] == ' ' ||
-            content[hash_start - 1] == '\t') {
-          content = content.substr(0, hash_start);
-          // Trim trailing spaces
-          while (!content.empty() &&
-                 (content.back() == ' ' || content.back() == '\t')) {
-            content.pop_back();
-          }
-        } else {
-          break;
-        }
-      } else {
-        break;
-      }
-    }
-
-    Advance();
-
-    Heading heading;
-    heading.level = level;
-    heading.raw_content = content;
-    return heading;
-  }
-
-  std::optional<CodeBlock> TryParseFencedCodeBlock() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent >= 4) [[unlikely]]
-      return std::nullopt;
-
-    auto trimmed = detail::TrimLeft(line);
-    if (trimmed.empty()) [[unlikely]]
-      return std::nullopt;
-
-    char fence_char = trimmed[0];
-    if (fence_char != '`' && fence_char != '~') [[unlikely]]
-      return std::nullopt;
-
-    size_t fence_length = 0;
-    while (fence_length < trimmed.size() &&
-           trimmed[fence_length] == fence_char) {
-      ++fence_length;
-    }
-
-    if (fence_length < 3) [[unlikely]]
-      return std::nullopt;
-
-    // Check for backtick in info string (not allowed for backtick fences)
-    std::pmr::string info_string(detail::Trim(trimmed.substr(fence_length)));
-    if (fence_char == '`' && info_string.find('`') != std::string::npos)
-        [[unlikely]] {
-      return std::nullopt;
-    }
-    // Decode backslash escapes in info string
-    info_string = detail::DecodeEscapesAndEntities(info_string);
-
-    Advance();
-
-    // Collect code content
-    std::pmr::string content;
-    bool found_closing = false;
-    while (!AtEnd()) {
-      std::string_view code_line = CurrentLine();
-
-      // Check for closing fence - must be indented < 4 spaces
-      int close_indent = detail::CountIndent(code_line);
-      if (close_indent < 4) {
-        auto code_trimmed = detail::TrimLeft(code_line);
-
-        // Count fence characters at start
-        size_t close_fence_len = 0;
-        while (close_fence_len < code_trimmed.size() &&
-               code_trimmed[close_fence_len] == fence_char) {
-          ++close_fence_len;
-        }
-
-        // Closing fence must be at least as long as opening fence
-        if (close_fence_len >= fence_length) {
-          // Rest of line must be only whitespace
-          bool is_closing = true;
-          for (size_t j = close_fence_len; j < code_trimmed.size(); ++j) {
-            if (code_trimmed[j] != ' ' && code_trimmed[j] != '\t') {
-              is_closing = false;
-              break;
-            }
-          }
-          if (is_closing) {
-            Advance();
-            found_closing = true;
-            break;
-          }
-        }
-      }
-
-      // Remove indentation from code line
-      if (indent > 0) {
-        content += detail::RemoveIndent(code_line, indent);
-      } else {
-        content += code_line;
-      }
-      content += '\n';
-      Advance();
-    }
-
-    // If unclosed, remove the trailing newline that was added for the last line
-    // (CommonMark spec: unclosed blocks don't include final newline)
-    if (!found_closing && !content.empty() && content.back() == '\n') {
-      content.pop_back();
-    }
-
-    CodeBlock block;
-    block.info_string = info_string;
-    block.content = content;
-    block.is_fenced = true;
-    return block;
-  }
-
-  std::optional<HtmlBlock> TryParseHtmlBlock() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent >= 4) [[unlikely]]
-      return std::nullopt;
-
-    auto trimmed = detail::TrimLeft(line);
-    if (trimmed.empty() || trimmed[0] != '<') [[unlikely]]
-      return std::nullopt;
-
-    int block_type = 0;
-    std::pmr::string end_condition;
-
-    // Type 1: <script>, <pre>, <style>, <textarea>
-    static const std::pmr::vector<std::pmr::string> type1_tags = {
-        "script", "pre", "style", "textarea"};
-    for (const auto& tag : type1_tags) {
-      std::pmr::string open_tag = "<" + tag;
-      if (trimmed.size() >= open_tag.size()) {
-        std::pmr::string lower;
-        for (size_t j = 0; j < open_tag.size(); ++j) {
-          lower += static_cast<char>(
-              std::tolower(static_cast<unsigned char>(trimmed[j])));
-        }
-        if (lower == open_tag) {
-          // Tag at end of line, or followed by space/tab/>/newline
-          if (trimmed.size() == open_tag.size()) {
-            block_type = 1;
-            end_condition = "</" + tag + ">";
-            break;
-          }
-          char next = trimmed[open_tag.size()];
-          if (next == ' ' || next == '>' || next == '\t' || next == '\n') {
-            block_type = 1;
-            end_condition = "</" + tag + ">";
-            break;
-          }
-        }
-      }
-    }
-
-    // Type 2: <!-- comment -->
-    // The text after <!-- cannot start with > or -> (per CommonMark spec)
-    if (block_type == 0 && trimmed.starts_with("<!--")) {
-      // Check that what follows is not > or ->
-      if (trimmed.size() > 4) {
-        char next = trimmed[4];
-        if (next != '>' &&
-            !(next == '-' && trimmed.size() > 5 && trimmed[5] == '>')) {
-          block_type = 2;
-          end_condition = "-->";
-        }
-      } else if (trimmed.size() == 4) {
-        // Just "<!--" with nothing after - valid start
-        block_type = 2;
-        end_condition = "-->";
-      }
-    }
-
-    // Type 3: <? processing instruction ?>
-    if (block_type == 0 && trimmed.starts_with("<?")) {
-      block_type = 3;
-      end_condition = "?>";
-    }
-
-    // Type 4: <!DOCTYPE
-    if (block_type == 0 && trimmed.size() >= 2 && trimmed[0] == '<' &&
-        trimmed[1] == '!') {
-      std::pmr::string prefix;
-      for (size_t j = 0; j < std::min(size_t(9), trimmed.size()); ++j) {
-        prefix += static_cast<char>(
-            std::toupper(static_cast<unsigned char>(trimmed[j])));
-      }
-      if (prefix.starts_with("<!DOCTYPE")) {
-        block_type = 4;
-        end_condition = ">";
-      }
-    }
-
-    // Type 5: <![CDATA[
-    if (block_type == 0 && trimmed.starts_with("<![CDATA[")) {
-      block_type = 5;
-      end_condition = "]]>";
-    }
-
-    // Type 6: Block-level HTML tags
-    static const std::pmr::vector<std::pmr::string> type6_tags = {
-        "address",    "article",  "aside",   "base",     "basefont",
-        "blockquote", "body",     "caption", "center",   "col",
-        "colgroup",   "dd",       "details", "dialog",   "dir",
-        "div",        "dl",       "dt",      "fieldset", "figcaption",
-        "figure",     "footer",   "form",    "frame",    "frameset",
-        "h1",         "h2",       "h3",      "h4",       "h5",
-        "h6",         "head",     "header",  "hr",       "html",
-        "iframe",     "legend",   "li",      "link",     "main",
-        "menu",       "menuitem", "nav",     "noframes", "ol",
-        "optgroup",   "option",   "p",       "param",    "search",
-        "section",    "summary",  "table",   "tbody",    "td",
-        "tfoot",      "th",       "thead",   "title",    "tr",
-        "track",      "ul"};
-
-    if (block_type == 0) {
-      bool is_closing = (trimmed.size() >= 2 && trimmed[1] == '/');
-      size_t tag_start = is_closing ? 2 : 1;
-
-      size_t tag_end = tag_start;
-      while (tag_end < trimmed.size() &&
-             (std::isalnum(static_cast<unsigned char>(trimmed[tag_end])) ||
-              trimmed[tag_end] == '-')) {
-        ++tag_end;
-      }
-
-      if (tag_end > tag_start) {
-        std::pmr::string tag_name;
-        for (size_t j = tag_start; j < tag_end; ++j) {
-          tag_name += static_cast<char>(
-              std::tolower(static_cast<unsigned char>(trimmed[j])));
-        }
-
-        for (const auto& t : type6_tags) {
-          if (tag_name == t) {
-            // Check for valid tag ending
-            if (tag_end < trimmed.size()) {
-              char next = trimmed[tag_end];
-              if (next == ' ' || next == '>' || next == '\t' || next == '/' ||
-                  next == '\n') {
-                block_type = 6;
-                break;
-              }
-            } else {
-              block_type = 6;
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    // Type 7: Other HTML tags (not interrupted by blank line same as type 6)
-    // Must be a complete tag followed only by whitespace
-    if (block_type == 0) {
-      // Check for opening or closing tag
-      bool is_closing = (trimmed.size() >= 2 && trimmed[1] == '/');
-      size_t tag_start = is_closing ? 2 : 1;
-
-      if (tag_start < trimmed.size() &&
-          std::isalpha(static_cast<unsigned char>(trimmed[tag_start]))) {
-        size_t tag_end = tag_start + 1;
-        while (tag_end < trimmed.size() &&
-               (std::isalnum(static_cast<unsigned char>(trimmed[tag_end])) ||
-                trimmed[tag_end] == '-')) {
-          ++tag_end;
-        }
-
-        // After tag name, must have valid HTML tag continuation: whitespace, /,
-        // > Anything else (like + or :) means this isn't a valid HTML tag
-        bool valid_tag = false;
-        if (tag_end >= trimmed.size()) {
-          // Just tag name, no closing - not valid
-        } else {
-          char next = trimmed[tag_end];
-          valid_tag =
-              (next == ' ' || next == '\t' || next == '/' || next == '>');
-        }
-        if (valid_tag) {
-          // For closing tags, only whitespace is allowed after tag name
-          if (is_closing) {
-            size_t search_pos = tag_end;
-            // Skip whitespace
-            while (
-                search_pos < trimmed.size() &&
-                (trimmed[search_pos] == ' ' || trimmed[search_pos] == '\t')) {
-              ++search_pos;
-            }
-            // Must end with >
-            if (search_pos < trimmed.size() && trimmed[search_pos] == '>') {
-              // Check rest is whitespace
-              bool only_whitespace = true;
-              for (size_t j = search_pos + 1; j < trimmed.size(); ++j) {
-                if (trimmed[j] != ' ' && trimmed[j] != '\t') {
-                  only_whitespace = false;
-                  break;
-                }
-              }
-              if (only_whitespace) {
-                block_type = 7;
-              }
-            }
-          } else {
-            // Validate attributes properly for type 7 HTML block
-            size_t search_pos = tag_end;
-            bool valid_attributes = true;
-            bool need_whitespace =
-                false;  // Track if we need whitespace before next attribute
-
-            while (search_pos < trimmed.size() && valid_attributes) {
-              char c = trimmed[search_pos];
-
-              if (c == '>') {
-                break;  // Found end of tag
-              } else if (c == '/') {
-                // Self-closing, must be followed by >
-                if (search_pos + 1 < trimmed.size() &&
-                    trimmed[search_pos + 1] == '>') {
-                  search_pos++;  // Will break on next iteration
-                } else {
-                  valid_attributes = false;
-                }
-              } else if (c == ' ' || c == '\t' || c == '\n') {
-                ++search_pos;             // Skip whitespace
-                need_whitespace = false;  // Whitespace seen
-              } else if (!need_whitespace &&
-                         (std::isalpha(static_cast<unsigned char>(c)) ||
-                          c == '_' || c == ':')) {
-                // Start of attribute name (must have whitespace before if not
-                // first)
-                ++search_pos;
-                while (search_pos < trimmed.size()) {
-                  char ac = trimmed[search_pos];
-                  if (std::isalnum(static_cast<unsigned char>(ac)) ||
-                      ac == '_' || ac == ':' || ac == '.' || ac == '-') {
-                    ++search_pos;
-                  } else {
-                    break;
-                  }
-                }
-                // Skip whitespace after attribute name
-                while (search_pos < trimmed.size() &&
-                       (trimmed[search_pos] == ' ' ||
-                        trimmed[search_pos] == '\t' ||
-                        trimmed[search_pos] == '\n')) {
-                  ++search_pos;
-                  need_whitespace = false;
-                }
-                // Optional attribute value
-                if (search_pos < trimmed.size() && trimmed[search_pos] == '=') {
-                  ++search_pos;
-                  // Skip whitespace after =
-                  while (search_pos < trimmed.size() &&
-                         (trimmed[search_pos] == ' ' ||
-                          trimmed[search_pos] == '\t' ||
-                          trimmed[search_pos] == '\n')) {
-                    ++search_pos;
-                  }
-                  if (search_pos >= trimmed.size()) {
-                    valid_attributes = false;
-                  } else if (trimmed[search_pos] == '"' ||
-                             trimmed[search_pos] == '\'') {
-                    char quote = trimmed[search_pos];
-                    ++search_pos;
-                    while (search_pos < trimmed.size() &&
-                           trimmed[search_pos] != quote) {
-                      ++search_pos;
-                    }
-                    if (search_pos >= trimmed.size()) {
-                      valid_attributes = false;
-                    } else {
-                      ++search_pos;  // Skip closing quote
-                      need_whitespace =
-                          true;  // Need whitespace before next attr
-                    }
-                  } else {
-                    // Unquoted value
-                    while (search_pos < trimmed.size()) {
-                      char vc = trimmed[search_pos];
-                      if (vc == ' ' || vc == '\t' || vc == '\n' || vc == '"' ||
-                          vc == '\'' || vc == '=' || vc == '<' || vc == '>' ||
-                          vc == '`') {
-                        break;
-                      }
-                      ++search_pos;
-                    }
-                    need_whitespace = true;  // Need whitespace before next attr
-                  }
-                }
-              } else {
-                // Invalid character - not valid HTML tag
-                valid_attributes = false;
-              }
-            }
-
-            if (valid_attributes && search_pos < trimmed.size() &&
-                trimmed[search_pos] == '>') {
-              // Check that rest of line is only whitespace
-              bool only_whitespace = true;
-              for (size_t j = search_pos + 1; j < trimmed.size(); ++j) {
-                if (trimmed[j] != ' ' && trimmed[j] != '\t') {
-                  only_whitespace = false;
-                  break;
-                }
-              }
-              if (only_whitespace) {
-                block_type = 7;
-              }
-            }
-          }  // End of else for opening tags
-        }
-      }
-    }
-
-    if (block_type == 0) [[unlikely]]
-      return std::nullopt;
-
-    // Collect HTML block content
-    std::pmr::string content;
-
-    while (!AtEnd()) {
-      std::string_view html_line = CurrentLine();
-      content += html_line;
-      content += '\n';
-
-      // Check for end condition
-      if (block_type <= 5) {
-        std::pmr::string lower_line;
-        for (char c : html_line) {
-          lower_line +=
-              static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-        if (lower_line.find(end_condition) != std::string::npos) {
-          Advance();
-          break;
-        }
-      }
-
-      Advance();
-
-      // Types 6 and 7 end at blank line
-      if ((block_type == 6 || block_type == 7) &&
-          (AtEnd() || detail::IsBlankLine(CurrentLine()))) {
-        break;
-      }
-    }
-
-    HtmlBlock block;
-    block.content = content;
-    block.block_type = block_type;
-    return block;
-  }
-
-  std::optional<BlockQuote> TryParseBlockQuote() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent >= 4) [[unlikely]]
-      return std::nullopt;
-
-    auto trimmed = detail::TrimLeft(line);
-    if (trimmed.empty() || trimmed[0] != '>') [[unlikely]]
-      return std::nullopt;
-
-    // Collect block quote lines
-    std::pmr::vector<std::pmr::string> quote_lines;
-
-    // Track state for lazy continuation rules
-    bool last_line_was_blank = false;
-    bool in_fenced_code = false;
-    char fence_char = 0;
-    size_t fence_length = 0;
-    bool in_indented_code = false;
-    bool in_paragraph = false;
-
-    while (!AtEnd()) {
-      std::string_view bq_line = CurrentLine();
-      auto bq_trimmed = detail::TrimLeft(bq_line);
-
-      if (bq_trimmed.starts_with(">")) {
-        // Remove > and optional space with proper tab handling
-        std::pmr::string bq_content = detail::RemoveBlockQuotePrefix(bq_line);
-        quote_lines.push_back(bq_content);
-
-        // Track if this line is blank inside the blockquote
-        auto inner_trimmed = detail::TrimLeft(bq_content);
-        last_line_was_blank = inner_trimmed.empty();
-        int inner_indent = detail::CountIndent(bq_content);
-
-        // Track block types for lazy continuation rules
-        if (!in_fenced_code) {
-          if (inner_indent >= 4 && !inner_trimmed.empty()) {
-            // Could be indented code block (if not continuing paragraph)
-            if (!in_paragraph) {
-              in_indented_code = true;
-              in_paragraph = false;
-            }
-          } else if (!inner_trimmed.empty()) {
-            // Non-indented, non-blank line starts/continues paragraph
-            in_indented_code = false;
-            in_paragraph = true;
-          }
-        }
-
-        if (last_line_was_blank) {
-          in_paragraph = false;
-          in_indented_code = false;
-        }
-
-        // Track fenced code blocks inside the blockquote
-        if (!in_fenced_code && !inner_trimmed.empty() &&
-            (inner_trimmed[0] == '`' || inner_trimmed[0] == '~')) {
-          char potential_fence = inner_trimmed[0];
-          size_t potential_len = 0;
-          while (potential_len < inner_trimmed.size() &&
-                 inner_trimmed[potential_len] == potential_fence) {
-            ++potential_len;
-          }
-          if (potential_len >= 3) {
-            if (potential_fence == '~' ||
-                inner_trimmed.substr(potential_len).find('`') ==
-                    std::string_view::npos) {
-              in_fenced_code = true;
-              fence_char = potential_fence;
-              fence_length = potential_len;
-            }
-          }
-        } else if (in_fenced_code && !inner_trimmed.empty() &&
-                   inner_trimmed[0] == fence_char) {
-          size_t close_len = 0;
-          while (close_len < inner_trimmed.size() &&
-                 inner_trimmed[close_len] == fence_char) {
-            ++close_len;
-          }
-          if (close_len >= fence_length) {
-            bool is_close = true;
-            for (size_t j = close_len; j < inner_trimmed.size(); ++j) {
-              if (inner_trimmed[j] != ' ' && inner_trimmed[j] != '\t') {
-                is_close = false;
-                break;
-              }
-            }
-            if (is_close) in_fenced_code = false;
-          }
-        }
-
-        Advance();
-      } else if (!bq_trimmed.empty() && !quote_lines.empty()) {
-        // Lazy continuation - only for paragraphs, not after blank lines,
-        // not inside fenced code blocks
-        bool is_continuation = true;
-        int bq_indent = detail::CountIndent(bq_line);
-
-        // No lazy continuation after blank line in blockquote
-        if (last_line_was_blank) {
-          is_continuation = false;
-        }
-
-        // No lazy continuation inside fenced code block or indented code block
-        if (in_fenced_code || in_indented_code) {
-          is_continuation = false;
-        }
-
-        // Lazy continuation only continues paragraphs
-        if (!in_paragraph) {
-          is_continuation = false;
-        }
-
-        // Check for block-level interrupts - but only if not indented 4+ spaces
-        // (4+ space indented lines can't start block-level elements, so they're
-        // always lazy continuation if other conditions are met)
-        if (is_continuation && bq_indent < 4) {
-          if (bq_trimmed.starts_with("#") || bq_trimmed.starts_with("```") ||
-              bq_trimmed.starts_with("~~~") || bq_trimmed.starts_with("---") ||
-              bq_trimmed.starts_with("***") || bq_trimmed.starts_with("___") ||
-              bq_trimmed.starts_with("- ") || bq_trimmed.starts_with("* ") ||
-              bq_trimmed.starts_with("+ ") || bq_trimmed.starts_with(">") ||
-              (bq_trimmed.size() >= 2 &&
-               std::isdigit(static_cast<unsigned char>(bq_trimmed[0])))) {
-            is_continuation = false;
-          }
-        }
-
-        if (is_continuation) {
-          // Mark lazy continuation with special prefix to prevent setext
-          // heading (but don't add if already marked)
-          if (!bq_trimmed.empty() && bq_trimmed[0] == '\x01') {
-            quote_lines.push_back(std::pmr::string(bq_trimmed));
-          } else {
-            quote_lines.push_back(std::pmr::string(1, '\x01') +
-                                  std::pmr::string(bq_trimmed));
-          }
-          last_line_was_blank = false;
-          // Lazy continuation continues the paragraph
-          in_paragraph = true;
-          in_indented_code = false;
-          Advance();
-        } else {
-          break;
-        }
-      } else {
-        break;
-      }
-    }
-
-    if (quote_lines.empty()) [[unlikely]]
-      return std::nullopt;
-
-    // Parse the content of the block quote
-    std::pmr::string quote_content;
-    for (const auto& ql : quote_lines) {
-      quote_content += ql;
-      quote_content += '\n';
-    }
-
-    BlockParser nested_parser;
-    Document nested_doc = nested_parser.Parse(quote_content);
-
-    // Promote link references from nested document to parent
-    if (parent_link_refs_) {
-      for (const auto& [label, dest_title] : nested_doc.link_references) {
-        if (parent_link_refs_->find(label) == parent_link_refs_->end()) {
-          parent_link_refs_->insert({label, dest_title});
-        }
-      }
-    }
-
-    // Transfer nested doc to parent's pools and get IDs
-    BlockQuote bq;
-    bq.children = TransferFromNestedDoc(nested_doc);
-    return bq;
-  }
-
-  std::optional<List> TryParseList() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent >= 4) [[unlikely]]
-      return std::nullopt;
-
-    auto trimmed = detail::TrimLeft(line);
-    if (trimmed.empty()) [[unlikely]]
-      return std::nullopt;
-
-    // Check for bullet list
-    bool is_ordered = false;
-    int start = 1;
-    char delimiter = '.';
-    char bullet_char = '-';
-
-    if (trimmed[0] == '-' || trimmed[0] == '+' || trimmed[0] == '*') {
-      bullet_char = trimmed[0];
-      // Marker can be followed by space, or be at end of line (empty item)
-      if (trimmed.size() == 1) {
-        // Just the bullet - valid empty item
-      } else if (trimmed[1] == ' ' || trimmed[1] == '\t') {
-        // Bullet + space - valid
-      } else {
-        return std::nullopt;  // Not a list marker
-      }
-    } else if (std::isdigit(static_cast<unsigned char>(trimmed[0]))) {
-      // Ordered list
-      is_ordered = true;
-      size_t num_end = 0;
-      while (num_end < trimmed.size() &&
-             std::isdigit(static_cast<unsigned char>(trimmed[num_end]))) {
-        ++num_end;
-      }
-      if (num_end == 0 || num_end > 9) [[unlikely]]
-        return std::nullopt;
-      if (num_end >= trimmed.size()) [[unlikely]]
-        return std::nullopt;
-
-      char delim = trimmed[num_end];
-      if (delim != '.' && delim != ')') [[unlikely]]
-        return std::nullopt;
-
-      start = std::stoi(std::string(trimmed.substr(0, num_end)));
-      delimiter = delim;
-
-      // Marker can be followed by space, or be at end of line (empty item)
-      if (num_end + 1 >= trimmed.size()) {
-        // Just number + delimiter - valid empty item
-      } else if (trimmed[num_end + 1] == ' ' || trimmed[num_end + 1] == '\t') {
-        // Number + delimiter + space - valid
-      } else {
-        return std::nullopt;  // Not a list marker
-      }
-    } else {
-      return std::nullopt;
-    }
-
-    // Parse list items
-    List list;
-    list.is_ordered = is_ordered;
-    list.start = start;
-    list.delimiter = delimiter;
-    list.bullet_char = bullet_char;
-    list.is_tight = true;
-
-    bool had_blank_line = false;
-
-    while (!AtEnd()) {
-      std::string_view item_line = CurrentLine();
-      int item_indent = detail::CountIndent(item_line);
-      auto item_trimmed = detail::TrimLeft(item_line);
-
-      // Check for blank line
-      if (detail::IsBlankLine(item_line)) {
-        had_blank_line = true;
-        Advance();
-        continue;
-      }
-
-      // Check for thematic break first - it takes precedence over list items
-      // Only applies to bullet lists where the bullet could be a thematic break
-      if (!is_ordered && item_indent < 4 && !item_trimmed.empty()) {
-        char first = item_trimmed[0];
-        if (first == '*' || first == '-' || first == '_') {
-          int count = 0;
-          bool valid_break = true;
-          for (char ch : item_trimmed) {
-            if (ch == first) {
-              ++count;
-            } else if (ch != ' ' && ch != '\t') {
-              valid_break = false;
-              break;
-            }
-          }
-          if (valid_break && count >= 3) {
-            // This is a thematic break, not a list item - end the list
-            break;
-          }
-        }
-      }
-
-      // Check for new list item
-      bool is_new_item = false;
-      if (is_ordered) {
-        if (item_indent < 4 && !item_trimmed.empty() &&
-            std::isdigit(static_cast<unsigned char>(item_trimmed[0]))) {
-          size_t num_end = 0;
-          while (
-              num_end < item_trimmed.size() &&
-              std::isdigit(static_cast<unsigned char>(item_trimmed[num_end]))) {
-            ++num_end;
-          }
-          if (num_end > 0 && num_end <= 9 && num_end < item_trimmed.size() &&
-              item_trimmed[num_end] == delimiter) {
-            if (num_end + 1 >= item_trimmed.size() ||
-                item_trimmed[num_end + 1] == ' ' ||
-                item_trimmed[num_end + 1] == '\t') {
-              is_new_item = true;
-            }
-          }
-        }
-      } else {
-        if (item_indent < 4 && !item_trimmed.empty() &&
-            item_trimmed[0] == bullet_char) {
-          // Match if: just the bullet, or bullet followed by space/tab
-          if (item_trimmed.size() == 1 || item_trimmed[1] == ' ' ||
-              item_trimmed[1] == '\t') {
-            is_new_item = true;
-          }
-        }
-      }
-
-      if (!is_new_item && !list.items.empty()) {
-        // Not a new item - the list is complete.
-        // Any valid continuation lines should have been collected by the inner
-        // loop. If we're here, the line belongs to a different block.
-        break;
-      }
-
-      if (is_new_item || list.items.empty()) {
-        // Start new item
-        if (had_blank_line && !list.items.empty()) {
-          list.is_tight = false;
-        }
-
-        ListItem item;
-        std::pmr::vector<std::pmr::string> item_lines;
-
-        // Get first line content with proper tab handling
-        // Expand tabs in the original line, then extract content after marker
-        std::pmr::string expanded_line = detail::ExpandTabs(item_line);
-        std::string_view expanded_trimmed = detail::TrimLeft(expanded_line);
-
-        // Calculate required indent based on content start position
-        // For `-    foo`, the content starts at column 5, so required_indent is
-        // 5 For `-\tfoo`, the content starts at column 4, so required_indent is
-        // 4
-        int expanded_item_indent = detail::CountIndent(expanded_line);
-        int content_start = expanded_item_indent;
-
-        // Find where the marker ends (bullet or number+delimiter)
-        size_t marker_end = 0;
-        if (is_ordered) {
-          while (marker_end < expanded_trimmed.size() &&
-                 std::isdigit(static_cast<unsigned char>(
-                     expanded_trimmed[marker_end]))) {
-            ++marker_end;
-          }
-          marker_end++;  // +1 for delimiter
-        } else {
-          marker_end = 1;  // bullet
-        }
-
-        // Find where content actually starts (skip all spaces after marker)
-        size_t content_pos = marker_end;
-        while (content_pos < expanded_trimmed.size() &&
-               (expanded_trimmed[content_pos] == ' ' ||
-                expanded_trimmed[content_pos] == '\t')) {
-          ++content_pos;
-        }
-
-        // Calculate skip amount for first_content extraction
-        size_t skip;
-
-        // Apply the "5-space rule": if first non-blank content is 5+ positions
-        // after the marker, it becomes an indented code block. Cap skip
-        // at marker + 1, so the extra spaces become code block indent.
-        if (content_pos == expanded_trimmed.size()) {
-          // Empty item - content start is marker + 1 space
-          content_start += static_cast<int>(marker_end) + 1;
-          skip = content_pos;  // Skip everything (empty)
-        } else if (static_cast<int>(content_pos) >
-                   static_cast<int>(marker_end) + 4) {
-          // 5-space rule: content starts at marker + 1, making excess into code
-          content_start += static_cast<int>(marker_end) + 1;
-          skip = marker_end + 1;  // Only skip marker + 1 space
-        } else {
-          content_start += static_cast<int>(content_pos);
-          skip = content_pos;  // Skip to actual content
-        }
-
-        std::pmr::string first_content =
-            std::pmr::string(expanded_trimmed.substr(skip));
-        item_lines.push_back(first_content);
-        Advance();
-        had_blank_line = false;
-
-        // Collect continuation lines
-        int required_indent = content_start;
-        bool first_line_empty =
-            first_content.empty() || detail::IsBlankLine(first_content);
-
-        // Track fenced code blocks to ignore blank lines within them
-        bool in_item_fenced_code = false;
-        char item_fence_char = 0;
-        size_t item_fence_length = 0;
-
-        // Track if we've seen a nested list marker (indent 1-3)
-        // This helps distinguish nested content from direct code blocks
-        bool has_nested_list = false;
-
-        // Check if first line starts a fenced code block
-        auto first_trimmed = detail::TrimLeft(first_content);
-        if (!first_trimmed.empty() &&
-            (first_trimmed[0] == '`' || first_trimmed[0] == '~')) {
-          size_t fence_len = 0;
-          while (fence_len < first_trimmed.size() &&
-                 first_trimmed[fence_len] == first_trimmed[0]) {
-            ++fence_len;
-          }
-          if (fence_len >= 3) {
-            in_item_fenced_code = true;
-            item_fence_char = first_trimmed[0];
-            item_fence_length = fence_len;
-          }
-        }
-
-        while (!AtEnd()) {
-          std::string_view cont_line = CurrentLine();
-
-          if (detail::IsBlankLine(cont_line)) {
-            // If the first line was empty (just the marker), a blank line
-            // ends this item - we can't continue after a blank for empty items
-            if (first_line_empty) {
-              Advance();
-              had_blank_line = true;
-              break;  // End item - don't collect more lines
-            }
-            item_lines.push_back("");
-            // Only count blank lines outside fenced code blocks
-            if (!in_item_fenced_code) {
-              had_blank_line = true;
-            }
-            Advance();
-            continue;
-          }
-
-          // Expand tabs for proper indent calculation
-          std::pmr::string expanded_cont = detail::ExpandTabs(cont_line);
-          int cont_indent = detail::CountIndent(expanded_cont);
-          auto cont_trimmed = detail::TrimLeft(expanded_cont);
-
-          // Check for new list item (same type) - only at original list indent
-          // If indented to be content of current item, it should be parsed as
-          // nested list by the BlockParser, not as a sibling item here
-          bool is_another_item = false;
-          if (cont_indent < required_indent && cont_indent < 4) {
-            if (is_ordered && !cont_trimmed.empty() &&
-                std::isdigit(static_cast<unsigned char>(cont_trimmed[0]))) {
-              size_t num_end = 0;
-              while (num_end < cont_trimmed.size() &&
-                     std::isdigit(
-                         static_cast<unsigned char>(cont_trimmed[num_end]))) {
-                ++num_end;
-              }
-              if (num_end > 0 && num_end < cont_trimmed.size() &&
-                  cont_trimmed[num_end] == delimiter) {
-                is_another_item = true;
-              }
-            } else if (!is_ordered && !cont_trimmed.empty() &&
-                       cont_trimmed[0] == bullet_char) {
-              // Match if: just the bullet, or bullet followed by space/tab
-              if (cont_trimmed.size() == 1 || cont_trimmed[1] == ' ' ||
-                  cont_trimmed[1] == '\t') {
-                is_another_item = true;
-              }
-            }
-          }
-
-          if (is_another_item) {
-            break;
-          }
-
-          // Check for other block-level interrupts
-          if (cont_indent < required_indent) {
-            // Check for different list type (different bullet or delimiter)
-            // A different list type starts a new list
-            // List markers at indent < 4 end the current item (sibling level)
-            // But at indent >= 4, they can be lazy continuation (not siblings)
-            if (cont_indent < 4) {
-              if (!cont_trimmed.empty() &&
-                  (cont_trimmed[0] == '-' || cont_trimmed[0] == '+' ||
-                   cont_trimmed[0] == '*')) {
-                // Bullet list marker
-                if (cont_trimmed.size() == 1 || cont_trimmed[1] == ' ' ||
-                    cont_trimmed[1] == '\t') {
-                  break;  // List marker ends item
-                }
-              }
-              if (!cont_trimmed.empty() &&
-                  std::isdigit(static_cast<unsigned char>(cont_trimmed[0]))) {
-                size_t ne = 0;
-                while (ne < cont_trimmed.size() &&
-                       std::isdigit(
-                           static_cast<unsigned char>(cont_trimmed[ne]))) {
-                  ++ne;
-                }
-                if (ne > 0 && ne < cont_trimmed.size() &&
-                    (cont_trimmed[ne] == '.' || cont_trimmed[ne] == ')')) {
-                  break;  // List marker ends item
-                }
-              }
-            }
-
-            // Check for block elements that can interrupt
-            if (cont_trimmed.starts_with(">") ||
-                cont_trimmed.starts_with("#") ||
-                cont_trimmed.starts_with("```") ||
-                cont_trimmed.starts_with("~~~")) {
-              break;
-            }
-            // Check for thematic break
-            if (cont_trimmed.size() >= 3) {
-              char first = cont_trimmed[0];
-              if (first == '-' || first == '*' || first == '_') {
-                int count = 0;
-                bool valid_break = true;
-                for (char ch : cont_trimmed) {
-                  if (ch == first) {
-                    ++count;
-                  } else if (ch != ' ') {
-                    valid_break = false;
-                    break;
-                  }
-                }
-                if (valid_break && count >= 3) {
-                  break;
-                }
-              }
-            }
-            // End list if not properly indented
-            if (!had_blank_line) {
-              // Lazy continuation - mark with \x01 to prevent block parsing
-              // (but don't add if already marked)
-              if (!cont_trimmed.empty() && cont_trimmed[0] == '\x01') {
-                item_lines.push_back(std::pmr::string(cont_trimmed));
-              } else {
-                item_lines.push_back(std::pmr::string(1, '\x01') +
-                                     std::pmr::string(cont_trimmed));
-              }
-              Advance();
-            } else {
-              break;
-            }
-          } else {
-            // Properly indented continuation - remove required_indent spaces
-            std::pmr::string dedented =
-                detail::RemoveIndent(expanded_cont, required_indent);
-
-            // Track fenced code blocks
-            auto dedented_trimmed = detail::TrimLeft(dedented);
-            int dedented_indent = detail::CountIndent(dedented);
-            if (!in_item_fenced_code && dedented_indent < 4 &&
-                !dedented_trimmed.empty() &&
-                (dedented_trimmed[0] == '`' || dedented_trimmed[0] == '~')) {
-              size_t fence_len = 0;
-              while (fence_len < dedented_trimmed.size() &&
-                     dedented_trimmed[fence_len] == dedented_trimmed[0]) {
-                ++fence_len;
-              }
-              if (fence_len >= 3) {
-                in_item_fenced_code = true;
-                item_fence_char = dedented_trimmed[0];
-                item_fence_length = fence_len;
-              }
-            } else if (in_item_fenced_code && !dedented_trimmed.empty() &&
-                       dedented_trimmed[0] == item_fence_char) {
-              size_t close_len = 0;
-              while (close_len < dedented_trimmed.size() &&
-                     dedented_trimmed[close_len] == item_fence_char) {
-                ++close_len;
-              }
-              if (close_len >= item_fence_length) {
-                bool is_close = true;
-                for (size_t j = close_len; j < dedented_trimmed.size(); ++j) {
-                  if (dedented_trimmed[j] != ' ' &&
-                      dedented_trimmed[j] != '\t') {
-                    is_close = false;
-                    break;
-                  }
-                }
-                if (is_close) in_item_fenced_code = false;
-              }
-            }
-
-            // Check for nested list markers (indent 0-3 with list marker)
-            if (!has_nested_list && dedented_indent >= 0 &&
-                dedented_indent < 4 && !dedented_trimmed.empty()) {
-              char fc = dedented_trimmed[0];
-              if (fc == '-' || fc == '+' || fc == '*') {
-                if (dedented_trimmed.size() == 1 ||
-                    dedented_trimmed[1] == ' ' || dedented_trimmed[1] == '\t') {
-                  has_nested_list = true;
-                }
-              } else if (std::isdigit(static_cast<unsigned char>(fc))) {
-                size_t ne = 0;
-                while (ne < dedented_trimmed.size() &&
-                       std::isdigit(
-                           static_cast<unsigned char>(dedented_trimmed[ne]))) {
-                  ++ne;
-                }
-                if (ne > 0 && ne < dedented_trimmed.size() &&
-                    (dedented_trimmed[ne] == '.' ||
-                     dedented_trimmed[ne] == ')')) {
-                  has_nested_list = true;
-                }
-              }
-            }
-
-            // If there was a blank line before this content, list becomes loose
-            // ONLY if the content is at the item's direct level:
-            // - indent 0: direct paragraph
-            // - indent >= 4 AND no nested list: direct indented code block
-            if (had_blank_line) {
-              if (dedented_indent == 0 ||
-                  (dedented_indent >= 4 && !has_nested_list)) {
-                list.is_tight = false;
-              }
-            }
-            item_lines.push_back(dedented);
-            Advance();
-            had_blank_line = false;
-          }
-        }
-
-        // Remove trailing blank lines
-        while (!item_lines.empty() && item_lines.back().empty()) {
-          item_lines.pop_back();
-        }
-
-        // Parse item content
-        std::pmr::string item_content;
-        for (const auto& il : item_lines) {
-          item_content += il;
-          item_content += '\n';
-        }
-
-        if (!item_content.empty()) {
-          BlockParser item_parser;
-          Document item_doc = item_parser.Parse(item_content);
-          // Transfer nested doc to parent's pools and get IDs
-          item.children = TransferFromNestedDoc(item_doc);
-
-          // Promote link references from nested document to parent
-          if (parent_link_refs_) {
-            for (const auto& [label, dest_title] : item_doc.link_references) {
-              if (parent_link_refs_->find(label) == parent_link_refs_->end()) {
-                parent_link_refs_->insert({label, dest_title});
-              }
-            }
-          }
-        }
-
-        list.items.push_back(std::move(item));
-      }
-    }
-
-    // Return nullopt if no items were collected
-    if (list.items.empty()) {
-      return std::nullopt;
-    }
-
-    // Check for loose list (items separated by blank lines)
-    for (auto& item : list.items) {
-      item.is_tight = list.is_tight;
-    }
-
-    return list;
-  }
-
-  std::optional<CodeBlock> TryParseIndentedCodeBlock() {
-    std::string_view line = CurrentLine();
-    int indent = detail::CountIndent(line);
-    if (indent < 4) [[unlikely]]
-      return std::nullopt;
-
-    std::pmr::string content;
-
-    while (!AtEnd()) {
-      std::string_view code_line = CurrentLine();
-      int code_indent = detail::CountIndent(code_line);
-
-      if (detail::IsBlankLine(code_line)) {
-        // Blank lines within code blocks preserve whitespace beyond 4 spaces
-        if (code_indent >= 4) {
-          content += detail::RemoveIndent(code_line, 4);
-        }
-        content += '\n';
-        Advance();
-        continue;
-      }
-
-      if (code_indent < 4) break;
-
-      content += detail::RemoveIndent(code_line, 4);
-      content += '\n';
-      Advance();
-    }
-
-    // Remove trailing blank lines
-    while (!content.empty() && content.back() == '\n') {
-      size_t last_newline = content.find_last_not_of('\n');
-      if (last_newline == std::string::npos) {
-        content.clear();
-      } else {
-        content = content.substr(0, last_newline + 1);
-        content += '\n';
-        break;
-      }
-    }
-
-    if (content.empty()) [[unlikely]]
-      return std::nullopt;
-
-    CodeBlock block;
-    block.content = content;
-    block.is_fenced = false;
-    return block;
-  }
-
-  BlockNode ParseParagraph() {
-    std::pmr::vector<std::pmr::string> para_lines;
-
-    while (!AtEnd()) {
-      std::string_view line = CurrentLine();
-
-      if (detail::IsBlankLine(line)) break;
-
-      int indent = detail::CountIndent(line);
-      auto trimmed = detail::TrimLeft(line);
-
-      // Check for setext heading underline
-      // Skip lines marked with \x01 (lazy continuation in blockquotes)
-      if (!para_lines.empty() && indent < 4 && !line.starts_with("\x01")) {
-        if (!trimmed.empty() && (trimmed[0] == '=' || trimmed[0] == '-')) {
-          char underline_char = trimmed[0];
-          // Find where underline chars end
-          size_t underline_end = 0;
-          while (underline_end < trimmed.size() &&
-                 trimmed[underline_end] == underline_char) {
-            ++underline_end;
-          }
-          // Must have at least one underline char
-          if (underline_end > 0) {
-            // Rest must be only whitespace (no mixed chars like "= =")
-            bool valid_underline = true;
-            for (size_t j = underline_end; j < trimmed.size(); ++j) {
-              if (trimmed[j] != ' ' && trimmed[j] != '\t') {
-                valid_underline = false;
-                break;
-              }
-            }
-            if (valid_underline) {
-              Advance();
-
-              Heading heading;
-              heading.level = (underline_char == '=') ? 1 : 2;
-
-              std::pmr::string heading_content;
-              for (size_t j = 0; j < para_lines.size(); ++j) {
-                if (j > 0) heading_content += '\n';
-                heading_content += para_lines[j];
-              }
-              heading.raw_content = heading_content;
-              return heading;
-            }
-          }
-        }
-      }
-
-      // Check for block-level interrupts
-      // Skip if line is marked with \x01 (lazy continuation)
-      if (indent < 4 && !line.starts_with("\x01")) {
-        // ATX heading: must be #, ##, etc. followed by space or end of line
-        if (trimmed.starts_with("#")) {
-          size_t hash_count = 0;
-          while (hash_count < trimmed.size() && trimmed[hash_count] == '#') {
-            ++hash_count;
-          }
-          if (hash_count <= 6 &&
-              (hash_count >= trimmed.size() || trimmed[hash_count] == ' ' ||
-               trimmed[hash_count] == '\t')) {
-            break;
-          }
-        }
-        if (trimmed.starts_with(">")) {
-          break;
-        }
-        // Fenced code block: must be at least 3 fence chars, and for backticks,
-        // the info string cannot contain backticks
-        if (trimmed.size() >= 3 && (trimmed[0] == '`' || trimmed[0] == '~')) {
-          char fence_char = trimmed[0];
-          size_t fence_len = 0;
-          while (fence_len < trimmed.size() &&
-                 trimmed[fence_len] == fence_char) {
-            ++fence_len;
-          }
-          if (fence_len >= 3) {
-            // For backticks, check that info string doesn't contain backticks
-            if (fence_char == '~') {
-              break;
-            }
-            auto info = detail::Trim(trimmed.substr(fence_len));
-            if (info.find('`') == std::string_view::npos) {
-              break;
-            }
-          }
-        }
-
-        // Check for thematic break
-        if (trimmed.size() >= 3) {
-          char first = trimmed[0];
-          if (first == '-' || first == '*' || first == '_') {
-            int count = 0;
-            bool valid_break = true;
-            for (char ch : trimmed) {
-              if (ch == first) {
-                ++count;
-              } else if (ch != ' ' && ch != '\t') {
-                valid_break = false;
-                break;
-              }
-            }
-            if (valid_break && count >= 3) {
-              break;
-            }
-          }
-        }
-
-        // Check for list item (but not if just -)
-        if ((trimmed.starts_with("- ") || trimmed.starts_with("+ ") ||
-             trimmed.starts_with("* ")) ||
-            (trimmed.size() >= 2 &&
-             std::isdigit(static_cast<unsigned char>(trimmed[0])))) {
-          if (trimmed.starts_with("- ") || trimmed.starts_with("+ ") ||
-              trimmed.starts_with("* ")) {
-            break;
-          }
-          // Check for ordered list
-          size_t num_end = 0;
-          while (num_end < trimmed.size() &&
-                 std::isdigit(static_cast<unsigned char>(trimmed[num_end]))) {
-            ++num_end;
-          }
-          if (num_end > 0 && num_end < trimmed.size() &&
-              (trimmed[num_end] == '.' || trimmed[num_end] == ')') &&
-              num_end + 1 < trimmed.size() &&  // Must have content after marker
-              (trimmed[num_end + 1] == ' ' || trimmed[num_end + 1] == '\t')) {
-            // Only interrupt if starts with 1
-            if (trimmed.substr(0, num_end) == "1") {
-              break;
-            }
-          }
-        }
-
-        // Check for HTML block (types 1-6 can interrupt paragraphs)
-        if (trimmed.starts_with("<")) {
-          // Type 1: script, pre, style, textarea
-          static const std::pmr::vector<std::pmr::string> type1_tags = {
-              "script", "pre", "style", "textarea"};
-          for (const auto& tag : type1_tags) {
-            std::pmr::string open_tag = "<" + tag;
-            if (trimmed.size() >= open_tag.size()) {
-              std::pmr::string lower;
-              for (size_t j = 0; j < open_tag.size(); ++j) {
-                lower += static_cast<char>(
-                    std::tolower(static_cast<unsigned char>(trimmed[j])));
-              }
-              if (lower == open_tag && (trimmed.size() == open_tag.size() ||
-                                        trimmed[open_tag.size()] == ' ' ||
-                                        trimmed[open_tag.size()] == '>' ||
-                                        trimmed[open_tag.size()] == '\t')) {
-                goto html_interrupt;
-              }
-            }
-          }
-          // Type 2-5
-          if (trimmed.starts_with("<!--") || trimmed.starts_with("<?") ||
-              trimmed.starts_with("<![CDATA[")) {
-            goto html_interrupt;
-          }
-          if (trimmed.size() >= 2 && trimmed[1] == '!' && trimmed.size() >= 9) {
-            std::pmr::string upper;
-            for (size_t j = 0; j < 9; ++j) {
-              upper += static_cast<char>(
-                  std::toupper(static_cast<unsigned char>(trimmed[j])));
-            }
-            if (upper.starts_with("<!DOCTYPE")) {
-              goto html_interrupt;
-            }
-          }
-          // Type 6: block-level tags
-          static const std::pmr::vector<std::pmr::string> type6_tags = {
-              "address",    "article",  "aside",   "base",     "basefont",
-              "blockquote", "body",     "caption", "center",   "col",
-              "colgroup",   "dd",       "details", "dialog",   "dir",
-              "div",        "dl",       "dt",      "fieldset", "figcaption",
-              "figure",     "footer",   "form",    "frame",    "frameset",
-              "h1",         "h2",       "h3",      "h4",       "h5",
-              "h6",         "head",     "header",  "hr",       "html",
-              "iframe",     "legend",   "li",      "link",     "main",
-              "menu",       "menuitem", "nav",     "noframes", "ol",
-              "optgroup",   "option",   "p",       "param",    "search",
-              "section",    "summary",  "table",   "tbody",    "td",
-              "tfoot",      "th",       "thead",   "title",    "tr",
-              "track",      "ul"};
-          bool is_closing = (trimmed.size() >= 2 && trimmed[1] == '/');
-          size_t tag_start = is_closing ? 2 : 1;
-          size_t tag_end = tag_start;
-          while (tag_end < trimmed.size() &&
-                 (std::isalnum(static_cast<unsigned char>(trimmed[tag_end])) ||
-                  trimmed[tag_end] == '-')) {
-            ++tag_end;
-          }
-          if (tag_end > tag_start) {
-            std::pmr::string tag_name;
-            for (size_t j = tag_start; j < tag_end; ++j) {
-              tag_name += static_cast<char>(
-                  std::tolower(static_cast<unsigned char>(trimmed[j])));
-            }
-            for (const auto& t : type6_tags) {
-              if (tag_name == t) {
-                if (tag_end >= trimmed.size() || trimmed[tag_end] == ' ' ||
-                    trimmed[tag_end] == '>' || trimmed[tag_end] == '\t' ||
-                    trimmed[tag_end] == '/') {
-                  goto html_interrupt;
-                }
-              }
-            }
-          }
-        }
-        if (false) {
-        html_interrupt:
-          break;
-        }
-      }
-
-      // Strip \x01 marker used for lazy continuation lines
-      if (!trimmed.empty() && trimmed[0] == '\x01') {
-        para_lines.push_back(std::pmr::string(trimmed.substr(1)));
-      } else {
-        para_lines.push_back(std::pmr::string(trimmed));
-      }
-      Advance();
-    }
-
-    Paragraph para;
-    std::pmr::string para_content;
-    for (size_t j = 0; j < para_lines.size(); ++j) {
-      if (j > 0) para_content += '\n';
-      para_content += para_lines[j];
-    }
-    para.raw_content = para_content;
-    return para;
-  }
-
-  void ParseInlines(std::pmr::vector<BlockNode>& blocks, InlineParser& parser) {
-    for (auto& block : blocks) {
-      std::visit(
-          [&parser, this](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              // Store raw_content in string_storage so string_views survive
-              // moves (SSO strings have data inside the object, which becomes
-              // invalid after move)
-              doc_->string_storage.push_back(std::move(node.raw_content));
-              std::string_view stable_content = doc_->string_storage.back();
-              node.children = parser.Parse(stable_content);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              // Store raw_content in string_storage so string_views survive
-              // moves
-              doc_->string_storage.push_back(std::move(node.raw_content));
-              std::string_view stable_content = doc_->string_storage.back();
-              node.children = parser.Parse(stable_content);
-            }
-            // BlockQuote and List children are already parsed by their nested
-            // BlockParser - do NOT recursively parse them again
-          },
-          block);
-    }
+    detail::BlockPass blocks;
+    std::string normalized;
+    detail::RunBlockPass(input, &blocks, &normalized);
+    return detail::DocumentBuilder(&blocks).Build();
   }
 };
 
-// =============================================================================
-// HTML Renderer
-// =============================================================================
+// Parses the text of a single paragraph or heading.
+class InlineParser {
+ public:
+  // Nodes are added to `inline_pool`, without which nothing can be parsed. They
+  // refer to a copy of the text in `string_storage`. If that is null, they
+  // refer to the text itself, and numeric character references stay as they
+  // are.
+  explicit InlineParser(const LinkRefMap* link_refs = nullptr,
+                        std::deque<std::pmr::string>* string_storage = nullptr,
+                        std::pmr::vector<InlineNode>* inline_pool = nullptr)
+      : string_storage_(string_storage), inline_pool_(inline_pool) {
+    references_.UseMap(link_refs);
+  }
+
+  // Returns the ids of the outermost nodes.
+  std::pmr::vector<InlineNodeId> Parse(std::string_view text) {
+    if (inline_pool_ == nullptr || text.empty()) return {};
+    if (text.size() > detail::kMaxSourceSize) std::abort();
+    std::pmr::string padded;
+    padded.reserve(1 + text.size() + detail::kPadding);
+    padded.push_back(' ');
+    padded.append(text);
+    padded.append(detail::kPadding, ' ');
+    char* copy = padded.data() + 1;
+    const uint32_t size = static_cast<uint32_t>(text.size());
+    detail::InlineBuilder builder(&references_, inline_pool_);
+    if (string_storage_ == nullptr) {
+      return builder.Build(copy, size, text.data(), nullptr);
+    }
+    copy = string_storage_->emplace_back(std::move(padded)).data() + 1;
+    return builder.Build(copy, size, copy, copy);
+  }
+
+ private:
+  detail::ReferenceTable references_;
+  std::deque<std::pmr::string>* string_storage_;
+  std::pmr::vector<InlineNode>* inline_pool_;
+};
 
 class HtmlRenderer {
  public:
   std::pmr::string Render(const Document& doc) {
-    doc_ = &doc;
-    std::pmr::string result;
-    // Pre-allocate based on block count heuristic (~100 chars per block)
-    result.reserve(doc.children.size() * 100 + 256);
-    RenderBlocks(doc.children, result, false);
-    return result;
-  }
-
- private:
-  const Document* doc_ = nullptr;
-  void RenderBlocks(const std::pmr::vector<BlockNode>& blocks,
-                    std::pmr::string& out, bool in_tight_list) {
-    for (size_t i = 0; i < blocks.size(); ++i) {
-      std::visit(
-          [this, &out, in_tight_list](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              RenderParagraph(node, out, in_tight_list);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              RenderHeading(node, out);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              out += "<hr />\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              RenderCodeBlock(node, out);
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              out += node.content;
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              RenderBlockQuote(node, out);
-            } else if constexpr (std::is_same_v<T, List>) {
-              RenderList(node, out);
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              // Handled by RenderList
-            }
-          },
-          blocks[i]);
-    }
-  }
-
-  void RenderParagraph(const Paragraph& para, std::pmr::string& out,
-                       bool in_tight_list) {
-    if (in_tight_list) {
-      RenderInlines(para.children, out);
-      out += '\n';
-    } else {
-      out += "<p>";
-      RenderInlines(para.children, out);
-      out += "</p>\n";
-    }
-  }
-
-  void RenderHeading(const Heading& heading, std::pmr::string& out) {
-    // Precomputed heading tags for levels 1-6 (avoids std::to_string)
-    static constexpr const char* kOpenTags[] = {"",     "<h1>", "<h2>", "<h3>",
-                                                "<h4>", "<h5>", "<h6>"};
-    static constexpr const char* kCloseTags[] = {
-        "", "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n"};
-    int level = heading.level;
-    if (level >= 1 && level <= 6) {
-      out += kOpenTags[level];
-      RenderInlines(heading.children, out);
-      out += kCloseTags[level];
-    }
-  }
-
-  void RenderCodeBlock(const CodeBlock& block, std::pmr::string& out) {
-    out += "<pre><code";
-    if (!block.info_string.empty()) {
-      // Extract language (first word of info string) using find
-      size_t end = block.info_string.find_first_of(" \t");
-      std::string_view lang =
-          (end == std::string::npos)
-              ? std::string_view(block.info_string)
-              : std::string_view(block.info_string).substr(0, end);
-      if (!lang.empty()) {
-        out += " class=\"language-";
-        out += detail::EscapeHtml(lang);
-        out += "\"";
-      }
-    }
-    out += ">";
-    out += detail::EscapeHtml(block.content);
-    out += "</code></pre>\n";
-  }
-
-  void RenderBlockQuote(const BlockQuote& bq, std::pmr::string& out) {
-    out += "<blockquote>\n";
-    RenderBlockIds(bq.children, out, false);
-    out += "</blockquote>\n";
-  }
-
-  // Render blocks from a vector of BlockNodeIds
-  void RenderBlockIds(const std::pmr::vector<BlockNodeId>& block_ids,
-                      std::pmr::string& out, bool in_tight_list) {
-    for (BlockNodeId id : block_ids) {
-      const auto& block = doc_->block_nodes[id];
-      std::visit(
-          [this, &out, in_tight_list](auto&& node) {
-            using T = std::decay_t<decltype(node)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              RenderParagraph(node, out, in_tight_list);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              RenderHeading(node, out);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              out += "<hr />\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              RenderCodeBlock(node, out);
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              out += node.content;
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              RenderBlockQuote(node, out);
-            } else if constexpr (std::is_same_v<T, List>) {
-              RenderList(node, out);
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              // Handled by RenderList
-            }
-          },
-          block);
-    }
-  }
-
-  void RenderList(const List& list, std::pmr::string& out) {
-    if (list.is_ordered) {
-      if (list.start == 1) {
-        out += "<ol>\n";
-      } else {
-        out += "<ol start=\"" + std::pmr::string(std::to_string(list.start)) +
-               "\">\n";
-      }
-    } else {
-      out += "<ul>\n";
-    }
-
-    for (const auto& item : list.items) {
-      out += "<li>";
-
-      if (list.is_tight && item.children.size() == 1) {
-        // Look up the first block by ID
-        const auto& first_block = doc_->block_nodes[item.children[0]];
-        if (std::holds_alternative<Paragraph>(first_block)) {
-          // Tight list with single paragraph - render without <p> tags
-          const auto& para = std::get<Paragraph>(first_block);
-          RenderInlines(para.children, out);
-        } else {
-          out += '\n';
-          RenderBlockIds(item.children, out, true);
-        }
-      } else if (list.is_tight) {
-        // Tight list with multiple blocks
-        out += '\n';
-        RenderBlockIds(item.children, out, true);
-      } else {
-        // Loose list
-        out += '\n';
-        RenderBlockIds(item.children, out, false);
-      }
-
-      out += "</li>\n";
-    }
-
-    if (list.is_ordered) {
-      out += "</ol>\n";
-    } else {
-      out += "</ul>\n";
-    }
-  }
-
-  void RenderInlines(const std::pmr::vector<InlineNodeId>& node_ids,
-                     std::pmr::string& out) {
-    for (InlineNodeId id : node_ids) {
-      const auto& node = doc_->inline_nodes[id];
-      std::visit(
-          [this, &out](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Text>) {
-              out += detail::EscapeHtml(n.content);
-            } else if constexpr (std::is_same_v<T, SoftBreak>) {
-              out += '\n';
-            } else if constexpr (std::is_same_v<T, HardBreak>) {
-              out += "<br />\n";
-            } else if constexpr (std::is_same_v<T, Code>) {
-              out += "<code>";
-              out += detail::EscapeHtml(n.content);
-              out += "</code>";
-            } else if constexpr (std::is_same_v<T, Emphasis>) {
-              out += "<em>";
-              RenderInlines(n.children, out);
-              out += "</em>";
-            } else if constexpr (std::is_same_v<T, Strong>) {
-              out += "<strong>";
-              RenderInlines(n.children, out);
-              out += "</strong>";
-            } else if constexpr (std::is_same_v<T, Link>) {
-              out += "<a href=\"" + detail::EscapeHtml(n.destination) + "\"";
-              if (!n.title.empty()) {
-                out += " title=\"" + detail::EscapeHtml(n.title) + "\"";
-              }
-              out += ">";
-              RenderInlines(n.children, out);
-              out += "</a>";
-            } else if constexpr (std::is_same_v<T, Image>) {
-              out += "<img src=\"" + detail::EscapeHtml(n.destination) + "\"";
-              out += " alt=\"" + detail::EscapeHtml(n.alt_text) + "\"";
-              if (!n.title.empty()) {
-                out += " title=\"" + detail::EscapeHtml(n.title) + "\"";
-              }
-              out += " />";
-            } else if constexpr (std::is_same_v<T, HtmlInline>) {
-              out += n.content;
-            }
-          },
-          node);
-    }
+    const size_t blocks = doc.children.size() + doc.block_nodes.size();
+    detail::HtmlWriter html(64 * blocks + 32 * doc.inline_nodes.size());
+    detail::HtmlVisitor visitor(&html);
+    detail::DocumentWalker(doc, &visitor).Walk();
+    return html.Finish();
   }
 };
 
@@ -6312,169 +5017,31 @@ class HtmlRenderer {
 // Public API
 // =============================================================================
 
-// Parse Markdown input and return an AST
+// Parses Markdown and returns its AST, which does not refer to the input.
 inline Document Parse(std::string_view input) {
-  // std::pmr::set_default_resource(&g_arena);
-  BlockParser parser;
-  return parser.Parse(input);
+  return BlockParser().Parse(input);
 }
 
-// Render a document AST to HTML
+// Renders an AST as HTML.
 inline std::pmr::string RenderHtml(const Document& doc) {
-  // std::pmr::set_default_resource(&g_arena);
-  HtmlRenderer renderer;
-  return renderer.Render(doc);
+  return HtmlRenderer().Render(doc);
 }
 
-// Convenience function: parse Markdown and render to HTML
+// Renders Markdown as HTML. The result is the same as RenderHtml(Parse(input)),
+// but it is much faster because there is no AST.
 inline std::pmr::string MarkdownToHtml(std::string_view input) {
-  std::pmr::set_default_resource(&g_arena);
-  return RenderHtml(Parse(input));
+  detail::BlockPass blocks;
+  std::string normalized;
+  detail::RunBlockPass(input, &blocks, &normalized);
+  return detail::TapeRenderer(&blocks).Render();
 }
 
-// Debug: print AST structure
+// Returns a readable outline of an AST for debugging.
 inline std::pmr::string DebugAst(const Document& doc, int indent = 0) {
   std::pmr::string result;
-  std::pmr::string prefix(indent * 2, ' ');
-
-  result += prefix + "Document\n";
-
-  std::function<void(const std::pmr::vector<BlockNode>&, int)> print_blocks;
-  std::function<void(const std::pmr::vector<BlockNodeId>&, int)>
-      print_block_ids;
-  std::function<void(const std::pmr::vector<InlineNodeId>&, int)> print_inlines;
-
-  print_inlines = [&](const std::pmr::vector<InlineNodeId>& node_ids, int ind) {
-    std::pmr::string p(ind * 2, ' ');
-    for (InlineNodeId id : node_ids) {
-      const auto& node = doc.inline_nodes[id];
-      std::visit(
-          [&](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Text>) {
-              result += p;
-              result += "Text: \"";
-              result += n.content;
-              result += "\"\n";
-            } else if constexpr (std::is_same_v<T, SoftBreak>) {
-              result += p + "SoftBreak\n";
-            } else if constexpr (std::is_same_v<T, HardBreak>) {
-              result += p + "HardBreak\n";
-            } else if constexpr (std::is_same_v<T, Code>) {
-              result += p + "Code: \"" + n.content + "\"\n";
-            } else if constexpr (std::is_same_v<T, Emphasis>) {
-              result += p + "Emphasis\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Strong>) {
-              result += p + "Strong\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Link>) {
-              result += p + "Link: " + n.destination + "\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Image>) {
-              result += p + "Image: " + n.destination + "\n";
-            } else if constexpr (std::is_same_v<T, HtmlInline>) {
-              result += p;
-              result += "HtmlInline: ";
-              result += n.content;
-              result += "\n";
-            }
-          },
-          node);
-    }
-  };
-
-  print_block_ids = [&](const std::pmr::vector<BlockNodeId>& block_ids,
-                        int ind) {
-    std::pmr::string p(ind * 2, ' ');
-    for (BlockNodeId id : block_ids) {
-      const auto& block = doc.block_nodes[id];
-      std::visit(
-          [&](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              result += p + "Paragraph\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              result += p + "Heading (level " +
-                        std::pmr::string(std::to_string(n.level)) + ")\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              result += p + "ThematicBreak\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              result += p + "CodeBlock";
-              if (!n.info_string.empty()) {
-                result += " (" + n.info_string + ")";
-              }
-              result += "\n";
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              result += p + "HtmlBlock (type " +
-                        std::pmr::string(std::to_string(n.block_type)) + ")\n";
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              result += p + "BlockQuote\n";
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, List>) {
-              result += p + "List (" +
-                        (n.is_ordered ? "ordered" : "unordered") +
-                        (n.is_tight ? ", tight" : ", loose") + ")\n";
-              for (const auto& item : n.items) {
-                result += p + "  ListItem\n";
-                print_block_ids(item.children, ind + 2);
-              }
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              result += p + "ListItem\n";
-              print_block_ids(n.children, ind + 1);
-            }
-          },
-          block);
-    }
-  };
-
-  print_blocks = [&](const std::pmr::vector<BlockNode>& blocks, int ind) {
-    std::pmr::string p(ind * 2, ' ');
-    for (const auto& block : blocks) {
-      std::visit(
-          [&](auto&& n) {
-            using T = std::decay_t<decltype(n)>;
-            if constexpr (std::is_same_v<T, Paragraph>) {
-              result += p + "Paragraph\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, Heading>) {
-              result += p + "Heading (level " +
-                        std::pmr::string(std::to_string(n.level)) + ")\n";
-              print_inlines(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, ThematicBreak>) {
-              result += p + "ThematicBreak\n";
-            } else if constexpr (std::is_same_v<T, CodeBlock>) {
-              result += p + "CodeBlock";
-              if (!n.info_string.empty()) {
-                result += " (" + n.info_string + ")";
-              }
-              result += "\n";
-            } else if constexpr (std::is_same_v<T, HtmlBlock>) {
-              result += p + "HtmlBlock (type " +
-                        std::pmr::string(std::to_string(n.block_type)) + ")\n";
-            } else if constexpr (std::is_same_v<T, BlockQuote>) {
-              result += p + "BlockQuote\n";
-              print_block_ids(n.children, ind + 1);
-            } else if constexpr (std::is_same_v<T, List>) {
-              result += p + "List (" +
-                        (n.is_ordered ? "ordered" : "unordered") +
-                        (n.is_tight ? ", tight" : ", loose") + ")\n";
-              for (const auto& item : n.items) {
-                result += p + "  ListItem\n";
-                print_block_ids(item.children, ind + 2);
-              }
-            } else if constexpr (std::is_same_v<T, ListItem>) {
-              result += p + "ListItem\n";
-              print_block_ids(n.children, ind + 1);
-            }
-          },
-          block);
-    }
-  };
-
-  print_blocks(doc.children, indent + 1);
+  detail::DebugVisitor visitor(indent, &result);
+  visitor.Enter(doc);
+  detail::DocumentWalker(doc, &visitor).Walk();
   return result;
 }
 
